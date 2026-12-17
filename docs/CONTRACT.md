@@ -15,7 +15,7 @@ since we are using int4 (4 bits, 0.5 bytes), a 32-bit register holds 8 of them. 
 
 We map the code 8 to real zero, so quantization is symmetric. See the image below.
 
-![hex to decimal mapping](images/hex_decimal_mapping.png)
+![hex to decimal mapping](/images/hex_decimal_mapping.png)
 
 So the integer is code - 8, and the real weight is (code - 8) x scale. Example: code B (11) gives 3 x scale.
 
