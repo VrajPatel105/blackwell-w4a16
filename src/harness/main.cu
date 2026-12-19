@@ -1,14 +1,5 @@
 // Harness for the W4A16 kernels.
 //
-//   w4a16                              correctness only, every kernel, every case
-//   w4a16 1                            correctness only, kernel id 1
-//   w4a16 --list                       print "<id> <name>" for every kernel and exit (nothing runs on the GPU)
-//   w4a16 --bench                      correctness, then timing of every kernel that passes
-//   w4a16 --bench --case 4096x4096_1   one case only (a case is <K>x<N>_<M>)
-//   w4a16 --csv                        --bench, machine-readable rows on stdout (progress on stderr)
-//   w4a16 1 --profile 4096x14336_1     one launch only, for ncu / nsys
-//   w4a16 --bench --ceiling 779        use this bandwidth ceiling (GB/s) instead of measuring it
-//
 // For each case: load the fixture, run the kernel on a NaN-poisoned output, compare
 // against the oracle, and only if it passes, time it.
 // Timing flushes L2 before every launch, so the number is DRAM bandwidth and not cache.
@@ -158,11 +149,24 @@ struct DeviceCase {
         allocations.push_back(in.C);
     }
 
+    // scratch for cross-block partial sums; allocated once per case, outside any timed region.
+    // Poisoned with 0xFF (a NaN in fp32), so a partial that was never written shows up as NaN in C.
+    void make_workspace(size_t bytes) {
+        if (bytes == 0) return;
+        CUDA_CHECK(cudaMalloc((void**)&in.workspace, bytes));
+        CUDA_CHECK(cudaMemset(in.workspace, 0xFF, bytes));
+        allocations.push_back(in.workspace);
+    }
+
     void free_all() {
         for (void* p : allocations) cudaFree(p);
         allocations.clear();
     }
 };
+
+static size_t workspace_for(const KernelEntry& e, const KernelInputs& in) {
+    return e.workspace_bytes ? e.workspace_bytes(in.M, in.K, in.N) : 0;
+}
 
 static DeviceCase load_case(const string& case_name) {
     Fixture f = load_fixture(FIXTURE_ROOT, case_name);
@@ -212,6 +216,7 @@ int main(int argc, char** argv) {
         }
 
         DeviceCase c = load_case(cases[0]);
+        c.make_workspace(workspace_for(*entry, c.in));
         CUDA_CHECK(cudaMemset(c.in.C, 0xFF, c.expected.size() * sizeof(half)));
 
         fprintf(stderr, "profiling %s on %s (single launch)\n", entry->name, cases[0].c_str());
@@ -255,6 +260,7 @@ int main(int argc, char** argv) {
             if (args.kernel_id >= 0 && e.id != args.kernel_id) continue;
 
             DeviceCase c = load_case(case_name);
+            c.make_workspace(workspace_for(e, c.in));
             const int M = c.in.M, N = c.in.N, K = c.in.K;
             const size_t out_bytes = c.expected.size() * sizeof(half);
             vector<half> h_out(c.expected.size());
