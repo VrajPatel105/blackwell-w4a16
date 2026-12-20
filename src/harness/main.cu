@@ -1,5 +1,14 @@
 // Harness for the W4A16 kernels.
 //
+//   w4a16                              correctness only, every kernel, every case
+//   w4a16 1                            correctness only, kernel id 1
+//   w4a16 --list                       print "<id> <name>" for every kernel and exit (nothing runs on the GPU)
+//   w4a16 --bench                      correctness, then timing of every kernel that passes
+//   w4a16 --bench --case 4096x4096_1   one case only (a case is <K>x<N>_<M>)
+//   w4a16 --csv                        --bench, machine-readable rows on stdout (progress on stderr)
+//   w4a16 1 --profile 4096x14336_1     one launch only, for ncu / nsys
+//   w4a16 --bench --ceiling 779        use this bandwidth ceiling (GB/s) instead of measuring it
+//
 // For each case: load the fixture, run the kernel on a NaN-poisoned output, compare
 // against the oracle, and only if it passes, time it.
 // Timing flushes L2 before every launch, so the number is DRAM bandwidth and not cache.
@@ -17,6 +26,7 @@
 #include "utils.cuh"
 #include "compare.cuh"
 #include "bench.cuh"
+#include "cublas_baseline.cuh"
 using namespace std;
 
 static const char* FIXTURE_ROOT = "fixtures";
@@ -100,31 +110,33 @@ static constexpr int WARMUP = 5;
 
 static void print_header(bool csv) {
     if (csv) {
-        printf("id,name,case,K,N,M,pass,max_abs_err,num_nan,ms,bytes,gb_per_s,ceiling_gb_per_s,pct_ceiling\n");
+        printf("id,name,case,K,N,M,pass,max_abs_err,num_nan,ms,bytes,gb_per_s,ceiling_gb_per_s,pct_ceiling,cublas_ms,speedup\n");
     } else {
-        printf("%-14s  %-22s  %-5s  %11s  %10s  %9s  %10s\n",
-               "case", "kernel", "check", "max_abs_err", "ms", "GB/s", "% ceiling");
+        printf("%-14s  %-22s  %-5s  %11s  %10s  %9s  %10s  %10s  %8s\n",
+               "case", "kernel", "check", "max_abs_err", "ms", "GB/s", "% ceiling", "cuBLAS ms", "speedup");
     }
 }
 
 // timing columns are blank / "-" when the kernel failed its check
 static void print_row(bool csv, const KernelEntry& e, const string& case_name, int K, int N, int M,
-                      const CheckResult& r, float ms, double bytes, double gbps, double ceiling, double pct) {
+                      const CheckResult& r, float ms, double bytes, double gbps, double ceiling, double pct,
+                      float cublas_ms, double speedup) {
     if (csv) {
         if (r.pass)
-            printf("%d,%s,%s,%d,%d,%d,1,%.6e,%d,%.6f,%.0f,%.2f,%.2f,%.2f\n",
-                   e.id, e.name, case_name.c_str(), K, N, M, r.max_abs_err, r.num_nan, ms, bytes, gbps, ceiling, pct);
+            printf("%d,%s,%s,%d,%d,%d,1,%.6e,%d,%.6f,%.0f,%.2f,%.2f,%.2f,%.6f,%.3f\n",
+                   e.id, e.name, case_name.c_str(), K, N, M, r.max_abs_err, r.num_nan, ms, bytes, gbps, ceiling, pct,
+                   cublas_ms, speedup);
         else
-            printf("%d,%s,%s,%d,%d,%d,0,%.6e,%d,,,,%.2f,\n",
+            printf("%d,%s,%s,%d,%d,%d,0,%.6e,%d,,,,%.2f,,,\n",
                    e.id, e.name, case_name.c_str(), K, N, M, r.max_abs_err, r.num_nan, ceiling);
         return;
     }
     if (r.pass)
-        printf("%-14s  %-22s  %-5s  %11.2e  %10.5f  %9.1f  %10.2f\n",
-               case_name.c_str(), e.name, "PASS", r.max_abs_err, ms, gbps, pct);
+        printf("%-14s  %-22s  %-5s  %11.2e  %10.5f  %9.1f  %10.2f  %10.5f  %7.2fx\n",
+               case_name.c_str(), e.name, "PASS", r.max_abs_err, ms, gbps, pct, cublas_ms, speedup);
     else
-        printf("%-14s  %-22s  %-5s  %11.2e  %10s  %9s  %10s\n",
-               case_name.c_str(), e.name, "FAIL", r.max_abs_err, "-", "-", "-");
+        printf("%-14s  %-22s  %-5s  %11.2e  %10s  %9s  %10s  %10s  %8s\n",
+               case_name.c_str(), e.name, "FAIL", r.max_abs_err, "-", "-", "-", "-", "-");
     fflush(stdout);
 }
 
@@ -283,7 +295,7 @@ int main(int argc, char** argv) {
                 printf("%s: %s  max_err=%g  nan=%d  [%s]\n",
                        case_name.c_str(), r.pass ? "PASS" : "FAIL", r.max_abs_err, r.num_nan, e.name);
             } else if (!r.pass) {
-                print_row(args.csv, e, case_name, K, N, M, r, 0.0f, 0.0, 0.0, ceiling, 0.0);
+                print_row(args.csv, e, case_name, K, N, M, r, 0.0f, 0.0, 0.0, ceiling, 0.0, 0.0f, 0.0);
             } else {
                 auto flush_l2 = [&]() {
                     CUDA_CHECK(cudaMemsetAsync(d_flush, 0, flush_bytes, 0));
@@ -294,7 +306,17 @@ int main(int argc, char** argv) {
                 const double gbps = c.bytes / (ms / 1e3) / 1e9;
                 const double pct  = gbps / ceiling * 100.0;
 
-                print_row(args.csv, e, case_name, K, N, M, r, ms, c.bytes, gbps, ceiling, pct);
+                // cuBLAS FP16 baseline on the same shape, timed the same way (same L2 flush, same iteration rule)
+                CublasBaseline cb;
+                cb.init(M, N, K);
+                auto run_cublas = [&]() { cb.run(c.in.A); };
+                const float cb_est = time_kernels(run_cublas, 1, 1, flush_l2);
+                const float cublas_ms = time_kernels(run_cublas, WARMUP, choose_iterations(cb_est), flush_l2);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                cb.destroy();
+                const double speedup = cublas_ms / ms;   // above 1 means your kernel is faster
+
+                print_row(args.csv, e, case_name, K, N, M, r, ms, c.bytes, gbps, ceiling, pct, cublas_ms, speedup);
             }
 
             c.free_all();
