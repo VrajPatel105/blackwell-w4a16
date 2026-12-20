@@ -55,6 +55,16 @@ __global__ void w4a16_gemv_partial_kernel(const uint8_t* W, const half* A, half*
 
         const uint32_t words[4] = {values.x, values.y, values.z, values.w};
 
+        // load this piece's 32 halves of A: 4 loads of 16 B each
+        const uint4* A4 = reinterpret_cast<const uint4*>( A + A_index );
+        uint32_t a_words[16];
+        #pragma unroll
+        for (int c = 0; c < 4; c++) {
+            uint4 t = A4[c];
+            a_words[4*c + 0] = t.x;  a_words[4*c + 1] = t.y;
+            a_words[4*c + 2] = t.z;  a_words[4*c + 3] = t.w;
+        }
+
         #pragma unroll
         for (int w = 0; w < 4; w++) {
             #pragma unroll
@@ -64,9 +74,10 @@ __global__ void w4a16_gemv_partial_kernel(const uint8_t* W, const half* A, half*
                 int lo = int(m & 0xFFFF) - 8; // slot p
                 int hi = int(m >> 16) - 8; // slot p + 4
 
-                int k  = 8 * w + 2 * p; // K offset of the low slot in this band
-
-                accu += float(lo) * __half2float(A[A_index + k]) + float(hi) * __half2float(A[A_index + k + 1]);
+                uint32_t a2   = a_words[4*w + p]; // two halves: A[k] and A[k+1]
+                float    a_lo = __half2float(__ushort_as_half(a2 & 0xFFFF)); // A[k]
+                float    a_hi = __half2float(__ushort_as_half(a2 >> 16)); // A[k+1]
+                accu += float(lo) * a_lo + float(hi) * a_hi;
             }
         }
     }
