@@ -23,7 +23,6 @@ __global__ void w4a16_gemv_kernel(const uint8_t* W, const half* A, half* C, cons
     const int bx = blockIdx.x;
     const int tx = threadIdx.x;
 
-
     int blocks_per_K_slice = N / N_TILE; // 4096 / 128 = 32 blocks per first K slice.. one K slice is rows 0 ... rows 128
     int col_tile_index = bx % blocks_per_K_slice;
     int k_slice_index = bx / blocks_per_K_slice;
@@ -35,23 +34,45 @@ __global__ void w4a16_gemv_kernel(const uint8_t* W, const half* A, half* C, cons
     int global_band_start_index = b0 + col_band_split * COARSEN;
 
     int base_byte_offset = global_band_start_index * (N * piece_bytes) + tx_col * piece_bytes; 
+    int bytes_per_band = N * piece_bytes;
+
+    float accu = 0.0f;
 
     for(size_t band = 0; band < COARSEN; band++){
 
         // first step is to dequant(W).
 
-        int reg0;
+        size_t start_index = base_byte_offset + band * bytes_per_band;
 
-        int start_index = band * (piece_bytes)
+        uint4 values = *reinterpret_cast<const uint4*>( W + start_index ); // this will lload the 16 byte piece into 4 regs inside values
+
+        // now we have those 4 words in values. this is 32 codes.
+        size_t A_index = (global_band_start_index + band) * CODES_PER_PIECE;
+
+        // now we unpack
+
+        const uint32_t words[4] = {values.x, values.y, values.z, values.w};
+
+        #pragma unroll
+        for (int w = 0; w < 4; w++) {
+            #pragma unroll
+            for (int p = 0; p < 4; p++) {
+                
+                uint32_t m = (words[w] >> (4 * p)) & 0x000F000F;
+                int lo = int(m & 0xFFFF) - 8; // slot p
+                int hi = int(m >> 16) - 8; // slot p + 4
+
+                int k  = 8 * w + 2 * p; // K offset of the low slot in this band
+
+                accu += float(lo) * __half2float(A[A_index + k]) + float(hi) * __half2float(A[A_index + k + 1]);
+            }
+        }
+
+
 
     }
 
     
-    
-
-
-
-
 }
 
 } // namespace
