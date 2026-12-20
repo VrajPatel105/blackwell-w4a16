@@ -14,7 +14,7 @@ namespace {
 
 constexpr int piece_bytes = 16;// 0 .. 31 codes bytes is 16 cuz each of them is int4 which is 0.5 x 32 = 16 bytes.
 
-__global__ void w4a16_gemv_kernel(const uint8_t* W, const half* A, half* C, const half* scale, float* workspace, int M, int N, int K){
+__global__ void w4a16_gemv_partial_kernel(const uint8_t* W, const half* A, half* C, const half* scale, float* workspace, int M, int N, int K){
 
     // for this kernel, M is 1 therefore: A = [1, K], output is C : [1, N]
     // the tile here is k_tile x 128 
@@ -92,16 +92,40 @@ __global__ void w4a16_gemv_kernel(const uint8_t* W, const half* A, half* C, cons
 
 }
 
+__global__ void w4a16_gemv_reduce_kernel(half* C, float* workspace, int M, int N, int K){
+
+    // C is [1, 4096] and workspace is [32, 4096].
+
+    const int bx = blockIdx.x;
+    const int tx = threadIdx.x;
+    int col = bx * THREADS + tx;
+
+    if(col < N){
+        float final_accu = 0.0f;
+        for(size_t i = 0; i < (K / K_TILE); i++){
+
+            int start_index = i * N + col;
+            final_accu += workspace[start_index];
+        }
+
+        C[col] = __float2half(final_accu);
+    }
+
+}
+
 } // namespace
 
 
 void w4a16_gemv(const uint8_t* W, const half* A, half* C, const half* scale, float* workspace, int M, int N, int K, cudaStream_t stream){
     
-    const int BLOCKS = ceil_div((N * K), (K_TILE * N_TILE));
-    dim3 grid(BLOCKS);
+    const int PARTIAL_KERNEL_BLOCKS = ceil_div((N * K), (K_TILE * N_TILE));
+    const int REDUCE_KERNEL_BLOCKS = ceil_div(N, THREADS);
+    dim3 partial_kernel_grid(PARTIAL_KERNEL_BLOCKS);
+    dim3 reduce_kernel_grid(REDUCE_KERNEL_BLOCKS);
     dim3 block(THREADS);
     const int shmem_bytes = 2 * N_TILE * sizeof(float);
-    w4a16_gemv_kernel<<<grid, block, shmem_bytes, stream>>>(W, A, C, scale, workspace, M, N, K);
+    w4a16_gemv_partial_kernel<<<partial_kernel_grid, block, shmem_bytes, stream>>>(W, A, C, scale, workspace, M, N, K);
+    w4a16_gemv_reduce_kernel<<<reduce_kernel_grid, block, 0, stream>>>(C, workspace, M, N, K); // passing M N K just in case
     cudaGetLastError();
 
 }
