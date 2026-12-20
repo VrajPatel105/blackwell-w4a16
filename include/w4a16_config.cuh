@@ -1,6 +1,7 @@
 #pragma once
 // Compile-time tile shape of kernel 01 (4-bit GEMV, M = 1).
 
+#include <utils.cuh>
 #include <cstddef>
 
 #ifndef W4A16_K_TILE
@@ -25,8 +26,6 @@ constexpr int COARSEN          = PIECES_PER_TILE / THREADS_PER_COL; // pieces ha
 static_assert(K_TILE % CODES_PER_PIECE == 0, "K_TILE must be a multiple of 32");
 static_assert(THREADS % N_TILE == 0, "THREADS must be a multiple of N_TILE");
 static_assert(PIECES_PER_TILE % THREADS_PER_COL == 0, "pieces per column must divide evenly among its threads");
-
-constexpr int ceil_div(int a, int b) { return (a + b - 1) / b; }
 
 // Scratch for cross-block partial sums: one FP32 value per (K-slice, output element).
 // I encoutered this same issue in last attention decode project, which is why this time theres a seperate scratchpad
