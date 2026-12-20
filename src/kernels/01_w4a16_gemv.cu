@@ -19,7 +19,9 @@ __global__ void w4a16_gemv_kernel(const uint8_t* W, const half* A, half* C, cons
     // for this kernel, M is 1 therefore: A = [1, K], output is C : [1, N]
     // the tile here is k_tile x 128 
     // K_TILE = 128, N_TILE = 128, M = 1, K = 4096, N = 4096
-    
+
+    extern __shared__ float smem_accu[];
+
     const int bx = blockIdx.x;
     const int tx = threadIdx.x;
 
@@ -57,7 +59,7 @@ __global__ void w4a16_gemv_kernel(const uint8_t* W, const half* A, half* C, cons
         for (int w = 0; w < 4; w++) {
             #pragma unroll
             for (int p = 0; p < 4; p++) {
-                
+
                 uint32_t m = (words[w] >> (4 * p)) & 0x000F000F;
                 int lo = int(m & 0xFFFF) - 8; // slot p
                 int hi = int(m >> 16) - 8; // slot p + 4
@@ -67,12 +69,27 @@ __global__ void w4a16_gemv_kernel(const uint8_t* W, const half* A, half* C, cons
                 accu += float(lo) * __half2float(A[A_index + k]) + float(hi) * __half2float(A[A_index + k + 1]);
             }
         }
+    }
 
+    int scale_index = (global_band_start_index/4) * N + tx_col;
 
+    accu = accu * __half2float(scale[scale_index]);
+
+    // now write the accu to smem.. this accu is one register per thread. and we want one accu as a local max sum for that col.
+    int flag = tx / N_TILE; // this tells if we are on the upper or lower half of thread. splitting thread from 0 .. 127 and from 128 to 255.
+    int smem_index = flag * N_TILE + (tx % N_TILE);
+
+    smem_accu[smem_index] = accu;
+
+    __syncthreads();
+    
+    // now add the thread's accu and it's partner's thread accu from the smem and write it to hbm. since only 128 threads are required, we have this if condition.
+    if(tx < N_TILE){
+        size_t workspace_index = bx * N_TILE + tx;
+        workspace[workspace_index] = smem_accu[tx] + smem_accu[tx + N_TILE];
 
     }
 
-    
 }
 
 } // namespace
@@ -84,7 +101,7 @@ void w4a16_gemv(const uint8_t* W, const half* A, half* C, const half* scale, flo
     dim3 grid(BLOCKS);
     dim3 block(THREADS);
     const int shmem_bytes = 2 * N_TILE * sizeof(float);
-    w4a16_gemv_kernel<<<grid, block, shmem_bytes, 0>>>(W, A, C, scale, workspace, M, N, K);
+    w4a16_gemv_kernel<<<grid, block, shmem_bytes, stream>>>(W, A, C, scale, workspace, M, N, K);
     cudaGetLastError();
 
 }
