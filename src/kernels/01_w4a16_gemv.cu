@@ -129,3 +129,20 @@ void w4a16_gemv(const uint8_t* W, const half* A, half* C, const half* scale, flo
     cudaGetLastError();
 
 }
+
+
+// output : 
+// this is for block size = 128 x 128
+// case            kernel                  check  max_abs_err          ms       GB/s   % ceiling   cuBLAS ms   speedup
+// 4096x4096_1     01_w4a16_gemv           PASS      1.56e-03     0.02397      361.6       47.20     0.05827     2.43x
+// 4096x1024_1     01_w4a16_gemv           PASS      1.52e-03     0.01402      155.0       20.24     0.02330     1.66x
+// 4096x14336_1    01_w4a16_gemv           PASS      1.89e-03     0.05482      553.0       72.18     0.16848     3.07x
+// 14336x4096_1    01_w4a16_gemv           PASS      2.19e-03     0.05907      513.2       66.98     0.17274     2.92x
+
+
+// this is for block size = 256 x 128 (didnt see much diff)
+// case            kernel                  check  max_abs_err          ms       GB/s   % ceiling   cuBLAS ms   speedup
+// 4096x4096_1     01_w4a16_gemv           PASS      1.56e-03     0.02416      358.7       46.80     0.05798     2.40x
+// 4096x1024_1     01_w4a16_gemv           PASS      1.52e-03     0.01603      135.5       17.68     0.02333     1.46x
+// 4096x14336_1    01_w4a16_gemv           PASS      1.89e-03     0.05552      546.0       71.23     0.16816     3.03x
+// 14336x4096_1    01_w4a16_gemv           PASS      2.19e-03     0.05642      537.3       70.10     0.17387     3.08x

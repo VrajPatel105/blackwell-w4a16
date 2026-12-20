@@ -22,3 +22,6 @@ add_executable(${TARGET}
   ${KERNEL_SRCS})
 target_include_directories(${TARGET} PRIVATE include)
 target_compile_options(${TARGET} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
+
+find_package(CUDAToolkit REQUIRED)
+target_link_libraries(w4a16 PRIVATE CUDA::cublas)
