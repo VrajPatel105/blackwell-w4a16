@@ -106,20 +106,50 @@ __global__ void w4a16_gemv_partial_kernel(const uint8_t* W, const half* A, half*
 __global__ void w4a16_gemv_reduce_kernel(half* C, float* workspace, int M, int N, int K){
 
     // C is [1, 4096] and workspace is [32, 4096].
+    // update : after ncu, it turns out that this kernel is taking 5us which is way more comparatively cuz this is only moving about 512 kib at 100gb/s .. 
+    // and the loop is what made it slow, so i will instead load all of the mem in smem then do the add.
+
+    extern __shared__ float smem[];
 
     const int bx = blockIdx.x;
     const int tx = threadIdx.x;
-    int col = bx * THREADS + tx;
+    const int ty = threadIdx.y;
+    int col = bx * REDUCE_COLS + tx;
+    int num_slices = K / K_TILE; // how many rows.
+    const int COARSEN_REDUCE = ceil_div(num_slices, REDUCE_ROWS);
 
-    if(col < N){
-        float final_accu = 0.0f;
-        for(size_t i = 0; i < (K / K_TILE); i++){
+    float accu = 0.0f;
+    for(size_t i = 0; i < COARSEN_REDUCE; i++){
 
-            int start_index = i * N + col;
-            final_accu += workspace[start_index];
+        int row = ty * COARSEN_REDUCE + i;
+        if(row < num_slices){
+            accu += workspace[row * N + col];
         }
 
+    }
+
+    // write the accu's total to smem
+
+    int smem_index = ty * REDUCE_COLS + tx;
+    smem[smem_index] = accu;
+
+    __syncthreads();
+
+    // finally now take all the values from smem and convert them and write it back to C
+    // here if we have slices 32, then smem is 8 x 32.
+
+    // only need 32 threads... so ty==0 will give us the threads tx = 0...31
+    if(ty == 0){
+
+        float final_accu = 0.0f;
+        for(size_t row = 0; row < REDUCE_ROWS; row++){
+
+            int index = row * REDUCE_COLS + tx;
+            final_accu += smem[index];
+
+        }
         C[col] = __float2half(final_accu);
+
     }
 
 }
@@ -130,13 +160,15 @@ __global__ void w4a16_gemv_reduce_kernel(half* C, float* workspace, int M, int N
 void w4a16_gemv(const uint8_t* W, const half* A, half* C, const half* scale, float* workspace, int M, int N, int K, cudaStream_t stream){
     
     const int PARTIAL_KERNEL_BLOCKS = ceil_div((N * K), (K_TILE * N_TILE));
-    const int REDUCE_KERNEL_BLOCKS = ceil_div(N, THREADS);
+    const int REDUCE_KERNEL_BLOCKS = ceil_div(N, REDUCE_COLS);
     dim3 partial_kernel_grid(PARTIAL_KERNEL_BLOCKS);
     dim3 reduce_kernel_grid(REDUCE_KERNEL_BLOCKS);
-    dim3 block(THREADS);
-    const int shmem_bytes = 2 * N_TILE * sizeof(float);
-    w4a16_gemv_partial_kernel<<<partial_kernel_grid, block, shmem_bytes, stream>>>(W, A, C, scale, workspace, M, N, K);
-    w4a16_gemv_reduce_kernel<<<reduce_kernel_grid, block, 0, stream>>>(C, workspace, M, N, K); // passing M N K just in case
+    dim3 block_partial(THREADS);
+    dim3 block_reduce(REDUCE_COLS, REDUCE_ROWS);
+    const int shmem_bytes_partial = 2 * N_TILE * sizeof(float);
+    const int shmem_bytes_reduce = REDUCE_ROWS * REDUCE_COLS * sizeof(float);
+    w4a16_gemv_partial_kernel<<<partial_kernel_grid, block_partial, shmem_bytes_partial, stream>>>(W, A, C, scale, workspace, M, N, K);
+    w4a16_gemv_reduce_kernel<<<reduce_kernel_grid, block_reduce, shmem_bytes_reduce, stream>>>(C, workspace, M, N, K); // passing M N K just in case
     cudaGetLastError();
 
 }

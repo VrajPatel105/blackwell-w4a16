@@ -22,6 +22,8 @@ constexpr int CODES_PER_PIECE  = 32; // one 16-byte piece = 32 codes of one colu
 constexpr int PIECES_PER_TILE  = K_TILE / CODES_PER_PIECE; // pieces of one column inside a block
 constexpr int THREADS_PER_COL  = THREADS / N_TILE; // threads sharing one column
 constexpr int COARSEN          = PIECES_PER_TILE / THREADS_PER_COL; // pieces handled by one thread
+constexpr int REDUCE_COLS      = 32;   // columns one reduce block owns (threadIdx.x range)
+constexpr int REDUCE_ROWS      = 8;    // slice workers per column (threadIdx.y range)
 
 static_assert(K_TILE % CODES_PER_PIECE == 0, "K_TILE must be a multiple of 32");
 static_assert(THREADS % N_TILE == 0, "THREADS must be a multiple of N_TILE");
