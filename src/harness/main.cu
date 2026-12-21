@@ -8,6 +8,7 @@
 //   w4a16 --csv                        --bench, machine-readable rows on stdout (progress on stderr)
 //   w4a16 1 --profile 4096x14336_1     one launch only, for ncu / nsys
 //   w4a16 --bench --ceiling 779        use this bandwidth ceiling (GB/s) instead of measuring it
+//   w4a16 --bench --graph              also time every kernel replayed as a CUDA graph (launch overhead removed)
 //
 // For each case: load the fixture, run the kernel on a NaN-poisoned output, compare
 // against the oracle, and only if it passes, time it.
@@ -48,6 +49,7 @@ struct Args {
     bool   bench        = false;
     bool   csv          = false;
     bool   list         = false;
+    bool   graph        = false;
     string case_name;            // empty = all cases
     string profile_case;         // not empty = single launch on this case
     double ceiling      = 0.0;   // GB/s, 0 = measure
@@ -75,6 +77,9 @@ static Args parse_args(int argc, char** argv) {
             a.bench = true;
         } else if (strcmp(s, "--list") == 0) {
             a.list = true;
+        } else if (strcmp(s, "--graph") == 0) {
+            a.graph = true;
+            a.bench = true;
         } else if (strcmp(s, "--case") == 0 && i + 1 < argc) {
             a.case_name = argv[++i];
         } else if (strcmp(s, "--profile") == 0 && i + 1 < argc) {
@@ -107,6 +112,42 @@ static int choose_iterations(float one_launch_ms) {
 }
 
 static constexpr int WARMUP = 5;
+
+// Replays whatever `enqueue` puts on a stream as a CUDA graph, back to back, and returns ms per replay
+// (GPU time, CPU launch cost hidden). Returns -1 if the capture fails.
+static float time_graph(const function<void(cudaStream_t)>& enqueue, cudaStream_t s) {
+    constexpr int REPS = 200, TRIALS = 5, GRAPH_WARMUP = 20;
+
+    cudaGraph_t     graph = nullptr;
+    cudaGraphExec_t exec  = nullptr;
+    if (cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) != cudaSuccess) { cudaGetLastError(); return -1.0f; }
+    enqueue(s);
+    if (cudaStreamEndCapture(s, &graph) != cudaSuccess || !graph) { cudaGetLastError(); return -1.0f; }
+    if (cudaGraphInstantiate(&exec, graph, 0) != cudaSuccess)     { cudaGetLastError(); cudaGraphDestroy(graph); return -1.0f; }
+
+    for (int i = 0; i < GRAPH_WARMUP; ++i) CUDA_CHECK(cudaGraphLaunch(exec, s));
+    CUDA_CHECK(cudaStreamSynchronize(s));
+
+    cudaEvent_t t0, t1;
+    CUDA_CHECK(cudaEventCreate(&t0));
+    CUDA_CHECK(cudaEventCreate(&t1));
+    vector<float> trials;
+    for (int t = 0; t < TRIALS; ++t) {
+        CUDA_CHECK(cudaEventRecord(t0, s));
+        for (int i = 0; i < REPS; ++i) CUDA_CHECK(cudaGraphLaunch(exec, s));
+        CUDA_CHECK(cudaEventRecord(t1, s));
+        CUDA_CHECK(cudaEventSynchronize(t1));
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, t0, t1));
+        trials.push_back(ms / REPS);
+    }
+    cudaEventDestroy(t0);
+    cudaEventDestroy(t1);
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+    sort(trials.begin(), trials.end());
+    return trials[TRIALS / 2];
+}
 
 static void print_header(bool csv) {
     if (csv) {
@@ -312,11 +353,79 @@ int main(int argc, char** argv) {
                 auto run_cublas = [&]() { cb.run(c.in.A); };
                 const float cb_est = time_kernels(run_cublas, 1, 1, flush_l2);
                 const float cublas_ms = time_kernels(run_cublas, WARMUP, choose_iterations(cb_est), flush_l2);
+                // graph replay. No flush inside the graph: one replay runs the launch on R different copies of W
+                // back to back, R * (W size) > L2, so every launch reads weights that are not in L2 (cold, like the
+                // flushed bench) and there is no flush-only baseline to subtract.
+                float graph_ms = -1.0f, graph_cb_ms = -1.0f;
+                if (args.graph) {
+                    cudaStream_t gs;
+                    CUDA_CHECK(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));   // the legacy stream 0 cannot be captured
+
+                    // your kernel: R copies of the packed W
+                    const size_t w_bytes = size_t(K) * N / 2;
+                    const int    R_k     = int(min<size_t>(64, flush_bytes / w_bytes + 2));
+                    vector<uint8_t*> w_copies;
+                    for (int i = 0; i < R_k; ++i) {
+                        uint8_t* d = nullptr;
+                        CUDA_CHECK(cudaMalloc((void**)&d, w_bytes));
+                        CUDA_CHECK(cudaMemcpy(d, c.in.W, w_bytes, cudaMemcpyDeviceToDevice));
+                        w_copies.push_back(d);
+                    }
+                    const float k_total = time_graph([&](cudaStream_t s) {
+                        for (int i = 0; i < R_k; ++i) {
+                            KernelInputs in2 = c.in;
+                            in2.W = w_copies[i];
+                            e.fn(in2, s);
+                        }
+                    }, gs);
+
+                    // cuBLAS: R copies of its FP16 W
+                    const size_t cw_bytes = size_t(K) * N * sizeof(half);
+                    const int    R_c      = int(min<size_t>(64, flush_bytes / cw_bytes + 2));
+                    vector<half*> cw_copies;
+                    for (int i = 0; i < R_c; ++i) {
+                        half* d = nullptr;
+                        CUDA_CHECK(cudaMalloc((void**)&d, cw_bytes));
+                        CUDA_CHECK(cudaMemset(d, 0x2E, cw_bytes));
+                        cw_copies.push_back(d);
+                    }
+                    CUBLAS_BASE_CHECK(cublasSetStream(cb.handle, gs));
+                    cb.run(c.in.A);                      // once outside the capture, so cuBLAS allocates its workspace now
+                    CUDA_CHECK(cudaStreamSynchronize(gs));
+                    half* cb_W_orig = cb.W;
+                    const float cb_total = time_graph([&](cudaStream_t s) {
+                        for (int i = 0; i < R_c; ++i) {
+                            cb.W = cw_copies[i];
+                            cb.run(c.in.A);
+                        }
+                    }, gs);
+                    cb.W = cb_W_orig;
+                    CUBLAS_BASE_CHECK(cublasSetStream(cb.handle, 0));
+
+                    if (k_total > 0)  graph_ms    = k_total  / R_k;
+                    if (cb_total > 0) graph_cb_ms = cb_total / R_c;
+
+                    CUDA_CHECK(cudaStreamSynchronize(gs));
+                    for (uint8_t* d : w_copies)  cudaFree(d);
+                    for (half* d : cw_copies)    cudaFree(d);
+                    CUDA_CHECK(cudaStreamDestroy(gs));
+                }
                 CUDA_CHECK(cudaDeviceSynchronize());
                 cb.destroy();
                 const double speedup = cublas_ms / ms;   // above 1 means your kernel is faster
 
                 print_row(args.csv, e, case_name, K, N, M, r, ms, c.bytes, gbps, ceiling, pct, cublas_ms, speedup);
+                if (args.graph && !args.csv) {
+                    if (graph_ms > 0 && graph_cb_ms > 0) {
+                        const double g_gbps = c.bytes / (graph_ms / 1e3) / 1e9;
+                        printf("%-14s  %-22s  %-5s  %11s  %10.5f  %9.1f  %10.2f  %10.5f  %7.2fx\n",
+                               case_name.c_str(), "  (graph replay)", "", "", graph_ms, g_gbps,
+                               g_gbps / ceiling * 100.0, graph_cb_ms, graph_cb_ms / graph_ms);
+                    } else {
+                        printf("%-14s  graph capture failed\n", case_name.c_str());
+                    }
+                    fflush(stdout);
+                }
             }
 
             c.free_all();
