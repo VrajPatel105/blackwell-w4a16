@@ -13,6 +13,9 @@ endif()
 
 file(GLOB KERNEL_SRCS CONFIGURE_DEPENDS src/kernels/*.cu)
 
+find_package(CUDAToolkit REQUIRED)
+
+# 4-bit kernels (01, 05), checked against the oracle fixtures
 add_executable(${TARGET}
   src/harness/main.cu
   src/harness/io.cu
@@ -20,8 +23,16 @@ add_executable(${TARGET}
   src/harness/timing.cu
   src/harness/ceiling.cu
   ${KERNEL_SRCS})
-target_include_directories(${TARGET} PRIVATE include)
-target_compile_options(${TARGET} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
 
-find_package(CUDAToolkit REQUIRED)
-target_link_libraries(w4a16 PRIVATE CUDA::cublas)
+# plain FP16 GEMM kernels (02, 03, 04), checked against cuBLAS
+add_executable(gemm_fp16
+  src/harness/gemm_main.cu
+  src/harness/compare.cu
+  src/harness/timing.cu
+  ${KERNEL_SRCS})
+
+foreach(t ${TARGET} gemm_fp16)
+  target_include_directories(${t} PRIVATE include)
+  target_compile_options(${t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
+  target_link_libraries(${t} PRIVATE CUDA::cublas)
+endforeach()
