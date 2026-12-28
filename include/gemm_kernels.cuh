@@ -8,10 +8,11 @@
 using GemmFn = void (*)(const half* A, const half* B, half* C, int M, int N, int K, cudaStream_t s);
 
 void fp16_wmma(const half* A, const half* B, half* C, int M, int N, int K, cudaStream_t s);
-
+void fp16_mma_sync(const half* A, const half* B, half* C, int M, int N, int K, cudaStream_t s);
 struct GemmEntry { int id; const char* name; GemmFn fn; };
 
 inline const GemmEntry GEMM_KERNELS[] = {
     {2, "02_fp16_wmma", fp16_wmma},
+    {3, "03_fp16_mma", fp16_mma_sync},
 };
 inline constexpr int NUM_GEMM_KERNELS = sizeof(GEMM_KERNELS) / sizeof(GEMM_KERNELS[0]);
