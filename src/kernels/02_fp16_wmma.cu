@@ -181,3 +181,41 @@ void fp16_wmma(const half* A, const half* B, half* C, int M, int N, int K, cudaS
     CUDA_CHECK(cudaGetLastError());
     
 }
+
+// output 
+// (venv) vraj@Vraj:/mnt/c/dev/projects/blackwell-w4a16$ ./build/gemm_fp16 2 --case 64x64x64
+// ./build/gemm_fp16 2
+// ./build/gemm_fp16 2 --decode
+// 64x64x64           02_fp16_wmma    PASS   max_err=0.00348663  nan=0
+// 64x64x16           02_fp16_wmma    PASS   max_err=0.00140142  nan=0
+// 1024x1024x1024     02_fp16_wmma    PASS   max_err=0.0156784  nan=0
+// 1008x784x528       02_fp16_wmma    PASS   max_err=0.0142097  nan=0
+// 2048x2048x2048     02_fp16_wmma    PASS   max_err=0.0310669  nan=0
+// 4096x4096x4096     02_fp16_wmma    PASS   max_err=0.0318985  nan=0
+// 16x4096x4096       02_fp16_wmma    PASS   max_err=0.0311584  nan=0
+// 128x4096x4096      02_fp16_wmma    PASS   max_err=0.0316391  nan=0
+// 16x1024x4096       02_fp16_wmma    PASS   max_err=0.0309296  nan=0
+// 128x1024x4096      02_fp16_wmma    PASS   max_err=0.0315704  nan=0
+// 16x14336x4096      02_fp16_wmma    PASS   max_err=0.0314178  nan=0
+// 128x14336x4096     02_fp16_wmma    PASS   max_err=0.031662  nan=0
+// 16x4096x14336      02_fp16_wmma    PASS   max_err=0.0640869  nan=0
+// 128x4096x14336     02_fp16_wmma    PASS   max_err=0.0650177  nan=0
+
+// bench output 
+// v) vraj@Vraj:/mnt/c/dev/projects/blackwell-w4a16$ ./build/gemm_fp16 2 --bench
+// ./build/gemm_fp16 2 --bench --decode
+// MxNxK              kernel          check    max_err         ms   TFLOP/s   % peak  cuBLAS TF   % cuBLAS
+// 64x64x16           02_fp16_wmma    PASS    1.40e-03     0.0045      0.03      0.0       0.03      100.0
+// 1024x1024x1024     02_fp16_wmma    PASS    1.57e-02     0.0968     22.19     25.6      58.20       38.1
+// 1008x784x528       02_fp16_wmma    PASS    1.42e-02     0.0329     25.34     29.2      48.93       51.8
+// 2048x2048x2048     02_fp16_wmma    PASS    3.11e-02     0.4731     36.31     41.8      71.14       51.0
+// 4096x4096x4096     02_fp16_wmma    PASS    3.19e-02     3.1994     42.96     49.5      76.59       56.1
+// MxNxK              kernel          check    max_err         ms   TFLOP/s   % peak  cuBLAS TF   % cuBLAS
+// 16x4096x4096       02_fp16_wmma    PASS    3.12e-02     0.1719      3.12      3.6       9.59       32.6
+// 128x4096x4096      02_fp16_wmma    PASS    3.16e-02     0.1810     23.73     27.3      60.92       39.0
+// 16x1024x4096       02_fp16_wmma    PASS    3.09e-02     0.1522      0.88      1.0       7.88       11.2
+// 128x1024x4096      02_fp16_wmma    PASS    3.16e-02     0.1604      6.69      7.7      39.38       17.0
+// 16x14336x4096      02_fp16_wmma    PASS    3.14e-02     0.2401      7.83      9.0      12.67       61.7
+// 128x14336x4096     02_fp16_wmma    PASS    3.17e-02     0.4592     32.74     37.7      67.33       48.6
+// 16x4096x14336      02_fp16_wmma    PASS    6.41e-02     0.5775      3.25      3.7      10.28       31.6
+// 128x4096x14336     02_fp16_wmma    PASS    6.50e-02     0.5905     25.46     29.3      67.56       37.7
