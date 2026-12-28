@@ -33,6 +33,7 @@ constexpr int ROWS_PER_PASS = NUM_THREADS / BLOCK_M;
 // constants for wmma
 constexpr int WARPS_PER_ROW = BLOCK_N / WARP_TILE_SIZE;
 constexpr int MMA_PER_ROW = WARP_TILE_SIZE / MMA_TILE_SIZE;
+constexpr int SMEM_B_STRIDE = BLOCK_N + 8;   // 8 unused halves per row, so rows start on different banks 
 
 static_assert((BLOCK_M * THREAD_PER_ROW_A) % NUM_THREADS == 0, "A tile must split evenly across threads");
 static_assert((BLOCK_K * THREAD_PER_ROW_B) % NUM_THREADS == 0, "B tile must split evenly across threads");
@@ -56,7 +57,7 @@ __global__ void fp16_wmma_kernel(size_t M, size_t N, size_t  K, const half* __re
 
 
     __shared__ __align__(16) half shared_mem_A[BLOCK_M][BLOCK_K];
-    __shared__ __align__(16) half shared_mem_B[BLOCK_K][BLOCK_N];
+    __shared__ __align__(16) half shared_mem_B[BLOCK_K][SMEM_B_STRIDE];
     __shared__ __align__(16) float shared_mem_C[BLOCK_M][BLOCK_N];
     
     wmma::fragment<wmma::accumulator, MMA_TILE_SIZE, MMA_TILE_SIZE, MMA_TILE_SIZE, float> acc [MMA_PER_ROW][MMA_PER_ROW];
@@ -123,7 +124,7 @@ __global__ void fp16_wmma_kernel(size_t M, size_t N, size_t  K, const half* __re
         wmma::fragment<wmma::matrix_b, MMA_TILE_SIZE, MMA_TILE_SIZE, MMA_TILE_SIZE, half, wmma::row_major> b_frag[MMA_PER_ROW];
 
         for(int i = 0; i < MMA_PER_ROW; i++){
-            wmma::load_matrix_sync(b_frag[i], &shared_mem_B[0][warp_tile_col + i * MMA_TILE_SIZE], BLOCK_N);
+            wmma::load_matrix_sync(b_frag[i], &shared_mem_B[0][warp_tile_col + i * MMA_TILE_SIZE], SMEM_B_STRIDE);
         }
 
         // multiply every A piece with every B piece and add into it's total
@@ -219,3 +220,15 @@ void fp16_wmma(const half* A, const half* B, half* C, int M, int N, int K, cudaS
 // 128x14336x4096     02_fp16_wmma    PASS    3.17e-02     0.4592     32.74     37.7      67.33       48.6
 // 16x4096x14336      02_fp16_wmma    PASS    6.41e-02     0.5775      3.25      3.7      10.28       31.6
 // 128x4096x14336     02_fp16_wmma    PASS    6.50e-02     0.5905     25.46     29.3      67.56       37.7
+
+
+// found out via ncu that the B smem was going into the same bank. so i optimized that.
+// shared load bank conflict went from 19.4 to 5.9 
+// for resutls, see the ncu-results/02-results/
+//output
+// MxNxK              kernel          check    max_err         ms   TFLOP/s   % peak  cuBLAS TF   % cuBLAS
+// 64x64x16           02_fp16_wmma    PASS    1.40e-03     0.0048      0.03      0.0       0.03       98.0
+// 1024x1024x1024     02_fp16_wmma    PASS    1.57e-02     0.0868     24.73     28.5      58.25       42.4
+// 1008x784x528       02_fp16_wmma    PASS    1.42e-02     0.0308     27.08     31.2      48.84       55.5
+// 2048x2048x2048     02_fp16_wmma    PASS    3.11e-02     0.3857     44.54     51.3      70.43       63.2
+// 4096x4096x4096     02_fp16_wmma    PASS    3.19e-02     2.6595     51.68     59.5      75.46       68.5
