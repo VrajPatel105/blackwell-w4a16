@@ -1,6 +1,8 @@
 #include "gemm_kernels.cuh"
 #include "utils.cuh"
 #include <mma.h>
+#include <cstdio>
+#include <cstdlib>
 using namespace nvcuda;
 
 // C[M,N] = A[M,K] . B[K,N], FP16 row-major, FP32 accumulation.
@@ -24,10 +26,13 @@ constexpr int THREAD_PER_ROW_B = BLOCK_N / NUM_ELE_PER_FLOAT4; // B size is 16 x
 constexpr int A_VEC_PASSES = (BLOCK_M * THREAD_PER_ROW_A) / NUM_THREADS;
 constexpr int B_VEC_PASSES = (BLOCK_K * THREAD_PER_ROW_B) / NUM_THREADS;
 
+// for C loop
+constexpr int C_PASSES = (BLOCK_M * BLOCK_N) / NUM_THREADS;
+constexpr int ROWS_PER_PASS = NUM_THREADS / BLOCK_M;
+
 // constants for wmma
 constexpr int WARPS_PER_ROW = BLOCK_N / WARP_TILE_SIZE;
 constexpr int MMA_PER_ROW = WARP_TILE_SIZE / MMA_TILE_SIZE;
-
 
 static_assert((BLOCK_M * THREAD_PER_ROW_A) % NUM_THREADS == 0, "A tile must split evenly across threads");
 static_assert((BLOCK_K * THREAD_PER_ROW_B) % NUM_THREADS == 0, "B tile must split evenly across threads");
@@ -35,7 +40,10 @@ static_assert(BLOCK_M % WARP_TILE_SIZE == 0, "BLOCK_M tile must be a multiple of
 static_assert(BLOCK_N % WARP_TILE_SIZE == 0, "BLOCK_N tile must be a multiple of warp tile");
 static_assert(WARP_TILE_SIZE % 16 == 0, "Warp tile must be a multiple of 16 for our tensor cores to work!");
 static_assert(BLOCK_K == MMA_TILE_SIZE, "BLOCK_K should be divisible with mma tile size");
-static_assert(NUM_THREADS < 1024, "number of threads must be less than the limit! 1024")
+static_assert(NUM_THREADS < 1024, "number of threads must be less than the limit! 1024");
+static_assert(BLOCK_K == MMA_TILE_SIZE, "BLOCK_K must equal the mma tile size: compute does one mma step along K per phase");
+static_assert(NUM_THREADS <= 1024, "a block can have at most 1024 threads");
+static_assert((BLOCK_M * BLOCK_N) % NUM_THREADS == 0, "C tile must split evenly across threads");
 
 __global__ void fp16_wmma_kernel(size_t M, size_t N, size_t  K, const half* __restrict__ A, const half* __restrict__ B, half* __restrict__ C){
     
@@ -49,6 +57,7 @@ __global__ void fp16_wmma_kernel(size_t M, size_t N, size_t  K, const half* __re
 
     __shared__ __align__(16) half shared_mem_A[BLOCK_M][BLOCK_K];
     __shared__ __align__(16) half shared_mem_B[BLOCK_K][BLOCK_N];
+    __shared__ __align__(16) float shared_mem_C[BLOCK_M][BLOCK_N];
     
     wmma::fragment<wmma::accumulator, MMA_TILE_SIZE, MMA_TILE_SIZE, MMA_TILE_SIZE, float> acc [MMA_PER_ROW][MMA_PER_ROW];
     // fill the acc array with 0
@@ -125,8 +134,33 @@ __global__ void fp16_wmma_kernel(size_t M, size_t N, size_t  K, const half* __re
         }
 
         __syncthreads();
-
+        
     } // phase loop
+
+    // acc is finished: put this warp's 4 tiles into shared memory
+    for(int i = 0; i < MMA_PER_ROW; i++){
+        for(int j = 0; j < MMA_PER_ROW; j++){
+            wmma::store_matrix_sync(&shared_mem_C[warp_tile_row + i * MMA_TILE_SIZE][warp_tile_col + j * MMA_TILE_SIZE],
+                                    acc[i][j], BLOCK_N, wmma::mem_row_major);
+        }
+    }
+
+    __syncthreads(); 
+
+    // now finally write the shared_mem_C to C , smem_c shape is 64x64
+    for(int pass = 0; pass < C_PASSES; pass++){
+        
+        const int row = pass * ROWS_PER_PASS + (tx / BLOCK_N);
+        const int col = tx % BLOCK_N;
+        size_t global_row = by * BLOCK_M + row;
+        size_t global_col = bx * BLOCK_N + col;
+        
+        if(global_row < M && global_col < N){
+            C[global_row * N + global_col] = __float2half(shared_mem_C[row][col]);
+        }
+
+    }
+    
 
 } // kernel
 
@@ -137,6 +171,10 @@ __global__ void fp16_wmma_kernel(size_t M, size_t N, size_t  K, const half* __re
 
 void fp16_wmma(const half* A, const half* B, half* C, int M, int N, int K, cudaStream_t stream) {
 
+    if(M % MMA_TILE_SIZE != 0 || N % MMA_TILE_SIZE != 0 || K % MMA_TILE_SIZE != 0){
+        fprintf(stderr, "fp16_wmma: M, N and K must be multiples of %d (got M=%d N=%d K=%d)\n", MMA_TILE_SIZE, M, N, K);
+        exit(EXIT_FAILURE);
+    }
     const dim3 block(NUM_THREADS);
     const dim3 grid(ceil_div(N, BLOCK_N), ceil_div(M, BLOCK_M));
     fp16_wmma_kernel<<<grid, block, 0, stream>>>(M, N, K, A, B, C);
