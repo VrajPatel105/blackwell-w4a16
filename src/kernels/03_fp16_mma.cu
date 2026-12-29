@@ -26,6 +26,7 @@ constexpr int B_VEC_PASSES = (BLOCK_K * THREAD_PER_ROW_B) / NUM_THREADS;
 
 
 constexpr int WARPS_PER_ROW = BLOCK_N / WARP_TILE_SIZE;
+constexpr int SMEM_A_STRIDE = BLOCK_K + 8; // unused halves for smem A to avoid bank conflict for smemA too. 
 constexpr int SMEM_B_STRIDE = BLOCK_N + 8;   // 8 unused halves per row, so rows start on different banks 
 
 static_assert((BLOCK_M * THREAD_PER_ROW_A) % NUM_THREADS == 0, "A tile must split evenly across threads");
@@ -74,7 +75,7 @@ __global__ void fp16_mma_sync_kernel(size_t M, size_t N, size_t  K, const half* 
     const int lane = tx % 32;  // for mma
 
 
-    __shared__ __align__(16) half shared_mem_A[BLOCK_M][BLOCK_K];
+    __shared__ __align__(16) half shared_mem_A[BLOCK_M][SMEM_A_STRIDE];
     __shared__ __align__(16) half shared_mem_B[BLOCK_K][SMEM_B_STRIDE];
 
     float acc[2][4][4] = {}; // for mma registers
@@ -207,3 +208,16 @@ void fp16_mma_sync(const half* A, const half* B, half* C, int M, int N, int K, c
     CUDA_CHECK(cudaGetLastError());
     
 }
+
+
+// // output 
+// (venv) vraj@Vraj:/mnt/c/dev/projects/blackwell-w4a16$ ./build/gemm_fp16 2 --bench --decode
+// MxNxK              kernel          check    max_err         ms   TFLOP/s   % peak  cuBLAS TF   % cuBLAS
+// 16x4096x4096       02_fp16_wmma    PASS    3.12e-02     0.1491      3.60      4.1       8.98       40.1
+// 128x4096x4096      02_fp16_wmma    PASS    3.16e-02     0.1552     27.67     31.9      57.73       47.9
+// 16x1024x4096       02_fp16_wmma    PASS    3.09e-02     0.1389      0.97      1.1       6.38       15.1
+// 128x1024x4096      02_fp16_wmma    PASS    3.16e-02     0.1443      7.44      8.6      34.31       21.7
+// 16x14336x4096      02_fp16_wmma    PASS    3.14e-02     0.2106      8.92     10.3      12.51       71.3
+// 128x14336x4096     02_fp16_wmma    PASS    3.17e-02     0.4012     37.47     43.2      64.79       57.8
+// 16x4096x14336      02_fp16_wmma    PASS    6.41e-02     0.4850      3.87      4.5      10.03       38.6
+// 128x4096x14336     02_fp16_wmma    PASS    6.50e-02     0.5035     29.86     34.4      65.63       45.5
