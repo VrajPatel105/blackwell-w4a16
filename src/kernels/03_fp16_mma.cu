@@ -59,6 +59,14 @@ __device__ inline void ldmatrix_x4_trans(const void* addr, uint32_t (&r)[4]) {
                  : "r"(a));
 }
 
+__device__ inline void mma_16x8x16(float (&c)[4], const uint32_t (&a)[4],
+                                   uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
 __global__ void fp16_mma_sync_kernel(size_t M, size_t N, size_t  K, const half* __restrict__ A, const half* __restrict__ B, half* __restrict__ C){
     
     const int bx = blockIdx.x;
@@ -73,6 +81,8 @@ __global__ void fp16_mma_sync_kernel(size_t M, size_t N, size_t  K, const half* 
     __shared__ __align__(16) half shared_mem_A[BLOCK_M][BLOCK_K];
     __shared__ __align__(16) half shared_mem_B[BLOCK_K][SMEM_B_STRIDE];
     __shared__ __align__(16) float shared_mem_C[BLOCK_M][BLOCK_N];
+
+    float acc[2][4][4] = {}; // for mma registers
 
     for(int ph = 0; ph < ceil_div(K, BLOCK_K); ph++){
 
@@ -131,12 +141,26 @@ __global__ void fp16_mma_sync_kernel(size_t M, size_t N, size_t  K, const half* 
         
         }
 
+        uint32_t b_regs[2][4];     // [which piece][which register]
+
         // now loading from smem_b where B's shape is 16 x 64
 
         for(int piece = 0; piece < 2; piece++){
 
-            int start_row = 
+            int start_col = warp_tile_col + piece * 16;
+            int col = start_col + lane / 16 * 8;
+            int row = lane % 16;
+            ldmatrix_x4_trans(&shared_mem_B[row][col], b_regs[piece]);
 
+        }
+
+        // the mma 
+        for (int i = 0; i < 2; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                const int piece = j / 2;
+                const int reg = j % 2 * 2;
+                mma_16x8x16(acc[i][j], a_regs[i], b_regs[piece][reg], b_regs[piece][reg+1]);
+            }
         }
 
         __syncthreads();
