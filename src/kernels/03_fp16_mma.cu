@@ -43,6 +43,22 @@ static_assert(BLOCK_K == MMA_TILE_SIZE, "BLOCK_K must equal the mma tile size: c
 static_assert(NUM_THREADS <= 1024, "a block can have at most 1024 threads");
 static_assert((BLOCK_M * BLOCK_N) % NUM_THREADS == 0, "C tile must split evenly across threads");
 
+// wrapper for ldmatrix
+__device__ inline void ldmatrix_x4(const void* addr, uint32_t (&r)[4]) {
+    uint32_t a = (uint32_t)__cvta_generic_to_shared(addr);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(a));
+}
+
+// ldmatrix wrapper for smemB since we want it to be transposed
+__device__ inline void ldmatrix_x4_trans(const void* addr, uint32_t (&r)[4]) {
+    uint32_t a = (uint32_t)__cvta_generic_to_shared(addr);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(a));
+}
+
 __global__ void fp16_mma_sync_kernel(size_t M, size_t N, size_t  K, const half* __restrict__ A, const half* __restrict__ B, half* __restrict__ C){
     
     const int bx = blockIdx.x;
@@ -51,6 +67,7 @@ __global__ void fp16_mma_sync_kernel(size_t M, size_t N, size_t  K, const half* 
     int warp_id = tx / NUM_THREADS_PER_WARP;
     int warp_tile_col = WARP_TILE_SIZE * (warp_id % WARPS_PER_ROW);
     int warp_tile_row = WARP_TILE_SIZE * (warp_id / WARPS_PER_ROW);
+    const int lane = tx % 32;  // for mma
 
 
     __shared__ __align__(16) half shared_mem_A[BLOCK_M][BLOCK_K];
@@ -101,7 +118,26 @@ __global__ void fp16_mma_sync_kernel(size_t M, size_t N, size_t  K, const half* 
         // for reference, if we take BLOCK_M = BLOCK_N = 64, BLOCK_K = 16 and WARP_TILE_SIZE = 32, 
         // smem_A is 64x16 and smem_B is 16x64
 
+        // for mma, our first step is to get the mem from smem_A to registeres using ldmatrix
 
+        uint32_t a_regs[2][4];     // [which piece][which register]
+
+        for(int piece = 0; piece < 2; piece++){
+
+            int start_row = warp_tile_row + piece * 16;
+            int row = start_row + lane % 16; 
+            int k = lane / 16 * 8;
+            ldmatrix_x4(&shared_mem_A[row][k], a_regs[piece]);
+        
+        }
+
+        // now loading from smem_b where B's shape is 16 x 64
+
+        for(int piece = 0; piece < 2; piece++){
+
+            int start_row = 
+
+        }
 
         __syncthreads();
         
