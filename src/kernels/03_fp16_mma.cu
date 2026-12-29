@@ -24,12 +24,8 @@ constexpr int THREAD_PER_ROW_B = BLOCK_N / NUM_ELE_PER_FLOAT4; // B size is 16 x
 constexpr int A_VEC_PASSES = (BLOCK_M * THREAD_PER_ROW_A) / NUM_THREADS;
 constexpr int B_VEC_PASSES = (BLOCK_K * THREAD_PER_ROW_B) / NUM_THREADS;
 
-// for C loop
-constexpr int C_PASSES = (BLOCK_M * BLOCK_N) / NUM_THREADS;
-constexpr int ROWS_PER_PASS = NUM_THREADS / BLOCK_M;
 
 constexpr int WARPS_PER_ROW = BLOCK_N / WARP_TILE_SIZE;
-constexpr int MMA_PER_ROW = WARP_TILE_SIZE / MMA_TILE_SIZE;
 constexpr int SMEM_B_STRIDE = BLOCK_N + 8;   // 8 unused halves per row, so rows start on different banks 
 
 static_assert((BLOCK_M * THREAD_PER_ROW_A) % NUM_THREADS == 0, "A tile must split evenly across threads");
@@ -80,7 +76,6 @@ __global__ void fp16_mma_sync_kernel(size_t M, size_t N, size_t  K, const half* 
 
     __shared__ __align__(16) half shared_mem_A[BLOCK_M][BLOCK_K];
     __shared__ __align__(16) half shared_mem_B[BLOCK_K][SMEM_B_STRIDE];
-    __shared__ __align__(16) float shared_mem_C[BLOCK_M][BLOCK_N];
 
     float acc[2][4][4] = {}; // for mma registers
 
@@ -167,10 +162,30 @@ __global__ void fp16_mma_sync_kernel(size_t M, size_t N, size_t  K, const half* 
         
     } // phase loop
 
+    // write back from mma to C
+    for(int i = 0; i < 2; i++){
+        for(int j = 0; j < 4; j++){
+            // there are 4 floats for it's 8 pieces. 
+            const int r = lane / 4;
+            const int c = lane % 4 * 2;
+            
+            
+            for(int f = 0; f < 4; f++){
+
+                // now will add dynamic indexing for each of those 4 floats.
+
+                const size_t row = by * BLOCK_M + warp_tile_row + (i * 16) + r + f / 2 * 8;
+                const size_t col = bx * BLOCK_N + warp_tile_col + (j * 8) + c + f % 2;
+
+                if(row < M && col < N){
+                    C[row * N + col] = __float2half(acc[i][j][f]);
+                }
+            }
+
+        }
+    }
         
-
     __syncthreads(); 
-
 
 
 } // kernel
