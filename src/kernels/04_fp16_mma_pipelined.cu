@@ -64,6 +64,23 @@ __device__ inline void mma_16x8x16(float (&c)[4], const uint32_t (&a)[4],
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
+// one 16-byte copy, global -> shared
+__device__ inline void cp_async_16(void* smem_dst, const void* gmem_src, uint32_t src_bytes) {
+    uint32_t dst = (uint32_t)__cvta_generic_to_shared(smem_dst);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(dst), "l"(gmem_src), "r"(src_bytes));
+}
+
+__device__ inline void cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n");
+}
+
+// N = how many of the newest groups may still be in flight
+template <int N>
+__device__ inline void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+}
+
 __global__ void fp16_mma_pipelined_kernel(size_t M, size_t N, size_t  K, const half* __restrict__ A, const half* __restrict__ B, half* __restrict__ C){
     
     const int bx = blockIdx.x;
