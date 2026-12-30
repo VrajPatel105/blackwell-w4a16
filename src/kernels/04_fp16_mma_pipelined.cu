@@ -90,13 +90,6 @@ __global__ void fp16_mma_pipelined_kernel(size_t M, size_t N, size_t  K, const h
             size_t A_global_row = by * BLOCK_M + A_view_ty;
             size_t A_global_col = ph * BLOCK_K + A_view_tx * NUM_ELE_PER_FLOAT4;
 
-            float4 a_vec = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            
-            if((A_global_row < M) && (A_global_col < K)){
-                a_vec = *reinterpret_cast<const float4*>(&A[A_global_row * K + A_global_col]);
-            }
-
-            *reinterpret_cast<float4*>(&shared_mem_A[A_view_ty][A_view_tx * NUM_ELE_PER_FLOAT4]) = a_vec;
 
         } // A pass loop
 
@@ -108,13 +101,7 @@ __global__ void fp16_mma_pipelined_kernel(size_t M, size_t N, size_t  K, const h
             size_t B_global_row = ph * BLOCK_K + B_view_ty;
             size_t B_global_col = bx * BLOCK_N + B_view_tx * NUM_ELE_PER_FLOAT4;
 
-            float4 b_vec = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
-            if((B_global_row < K) && (B_global_col < N)){
-                b_vec = *reinterpret_cast<const float4*>(&B[B_global_row * N + B_global_col]);
-            }
-
-            *reinterpret_cast<float4*>(&shared_mem_B[B_view_ty][B_view_tx * NUM_ELE_PER_FLOAT4]) = b_vec;
         } // B pass loop
 
         __syncthreads();
