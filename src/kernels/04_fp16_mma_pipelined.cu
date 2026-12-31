@@ -250,3 +250,21 @@ void fp16_mma_pipelined(const half* A, const half* B, half* C, int M, int N, int
     CUDA_CHECK(cudaGetLastError());
     
 }
+
+// output 
+
+// with cp_async_wait<1> this iss what is gonna hide our timeline
+// MxNxK              kernel          check    max_err         ms   TFLOP/s   % peak  cuBLAS TF   % cuBLAS
+// 64x64x16           04_fp16_mma_pipelined  PASS    1.40e-03     0.0059      0.02      0.0       0.02      115.3
+// 1024x1024x1024     04_fp16_mma_pipelined  PASS    1.57e-02     0.0548     39.20     45.2      54.38       72.1
+// 1008x784x528       04_fp16_mma_pipelined  PASS    1.42e-02     0.0324     25.77     29.7      39.82       64.7
+// 2048x2048x2048     04_fp16_mma_pipelined  PASS    3.11e-02     0.3029     56.71     65.3      70.37       80.6
+// 4096x4096x4096     04_fp16_mma_pipelined  PASS    3.19e-02     2.2250     61.77     71.2      76.59       80.7
+
+// with cp_async_wait<0>
+// MxNxK              kernel          check    max_err         ms   TFLOP/s   % peak  cuBLAS TF   % cuBLAS
+// 64x64x16           04_fp16_mma_pipelined  PASS    1.40e-03     0.0073      0.02      0.0       0.02       93.0
+// 1024x1024x1024     04_fp16_mma_pipelined  PASS    1.57e-02     0.0630     34.07     39.2      54.34       62.7
+// 1008x784x528       04_fp16_mma_pipelined  PASS    1.42e-02     0.0365     22.86     26.3      40.37       56.6
+// 2048x2048x2048     04_fp16_mma_pipelined  PASS    3.11e-02     0.3192     53.83     62.0      70.34       76.5
+// 4096x4096x4096     04_fp16_mma_pipelined  PASS    3.19e-02     2.3047     59.63     68.7      76.32       78.1
