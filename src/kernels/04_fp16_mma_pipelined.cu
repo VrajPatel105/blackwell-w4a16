@@ -94,6 +94,12 @@ __global__ void fp16_mma_pipelined_kernel(size_t M, size_t N, size_t  K, const h
 
     __shared__ __align__(16) half shared_mem_A[BLOCK_M][SMEM_A_STRIDE];
     __shared__ __align__(16) half shared_mem_B[BLOCK_K][SMEM_B_STRIDE];
+    
+    // __shared__ __align__(16) half shared_mem_A_0[BLOCK_M][SMEM_A_STRIDE];
+    // __shared__ __align__(16) half shared_mem_A_1[BLOCK_M][SMEM_A_STRIDE];
+
+    // __shared__ __align__(16) half shared_mem_B_0[BLOCK_K][SMEM_B_STRIDE];
+    // __shared__ __align__(16) half shared_mem_B_1[BLOCK_K][SMEM_B_STRIDE];
 
     float acc[2][4][4] = {}; // for mma registers
 
@@ -107,6 +113,9 @@ __global__ void fp16_mma_pipelined_kernel(size_t M, size_t N, size_t  K, const h
             size_t A_global_row = by * BLOCK_M + A_view_ty;
             size_t A_global_col = ph * BLOCK_K + A_view_tx * NUM_ELE_PER_FLOAT4;
 
+            uint32_t src_bytes = (A_global_row < M && A_global_col < K) ? 16 : 0; 
+
+            cp_async_16(&shared_mem_A[A_view_ty][A_view_tx * NUM_ELE_PER_FLOAT4], &A[A_global_row * K + A_global_col], src_bytes);
 
         } // A pass loop
 
@@ -118,8 +127,15 @@ __global__ void fp16_mma_pipelined_kernel(size_t M, size_t N, size_t  K, const h
             size_t B_global_row = ph * BLOCK_K + B_view_ty;
             size_t B_global_col = bx * BLOCK_N + B_view_tx * NUM_ELE_PER_FLOAT4;
 
+            uint32_t src_bytes = (B_global_row < K && B_global_col < N) ? 16 : 0; 
+            
+            cp_async_16(&shared_mem_B[B_view_ty][B_view_tx * NUM_ELE_PER_FLOAT4], &B[B_global_row * N + B_global_col], src_bytes);
+
 
         } // B pass loop
+
+        cp_async_commit();
+        cp_async_wait<0>();
 
         __syncthreads();
 
