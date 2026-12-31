@@ -29,6 +29,9 @@ constexpr int WARPS_PER_ROW = BLOCK_N / WARP_TILE_SIZE;
 constexpr int SMEM_A_STRIDE = BLOCK_K + 8; // unused halves for smem A to avoid bank conflict for smemA too. 
 constexpr int SMEM_B_STRIDE = BLOCK_N + 8;   // 8 unused halves per row, so rows start on different banks 
 
+// for pipeline
+constexpr int NUM_STAGES = 2;
+
 static_assert((BLOCK_M * THREAD_PER_ROW_A) % NUM_THREADS == 0, "A tile must split evenly across threads");
 static_assert((BLOCK_K * THREAD_PER_ROW_B) % NUM_THREADS == 0, "B tile must split evenly across threads");
 static_assert(BLOCK_M % WARP_TILE_SIZE == 0, "BLOCK_M tile must be a multiple of warp tile");
@@ -81,6 +84,48 @@ __device__ inline void cp_async_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
 }
 
+__device__ inline void load_slice(
+    size_t M, size_t N, size_t K,
+    const half* __restrict__ A, const half* __restrict__ B,
+    int slice,
+    half (*smem_A)[SMEM_A_STRIDE], // one A tile (one stage)
+    half (*smem_B)[SMEM_B_STRIDE]) // one B tile (one stage)
+{
+    const int tx = threadIdx.x;
+    const int bx = blockIdx.x;
+    const int by = blockIdx.y;
+
+    for(int pass = 0; pass < A_VEC_PASSES; pass++){
+    
+    const int A_view_ty = pass * (NUM_THREADS / THREAD_PER_ROW_A) +  (tx / THREAD_PER_ROW_A);
+    const int A_view_tx = tx % THREAD_PER_ROW_A;
+
+    size_t A_global_row = by * BLOCK_M + A_view_ty;
+    size_t A_global_col = slice * BLOCK_K + A_view_tx * NUM_ELE_PER_FLOAT4;
+
+    uint32_t src_bytes = (A_global_row < M && A_global_col < K) ? 16 : 0; 
+
+    cp_async_16(&smem_A[A_view_ty][A_view_tx * NUM_ELE_PER_FLOAT4], &A[A_global_row * K + A_global_col], src_bytes);
+
+} // A pass loop
+
+for(int pass = 0; pass < B_VEC_PASSES; pass++){
+
+    const int B_view_ty = pass * (NUM_THREADS / THREAD_PER_ROW_B) + (tx / THREAD_PER_ROW_B);
+    const int B_view_tx = tx % THREAD_PER_ROW_B;
+
+    size_t B_global_row = slice * BLOCK_K + B_view_ty;
+    size_t B_global_col = bx * BLOCK_N + B_view_tx * NUM_ELE_PER_FLOAT4;
+
+    uint32_t src_bytes = (B_global_row < K && B_global_col < N) ? 16 : 0; 
+    
+    cp_async_16(&smem_B[B_view_ty][B_view_tx * NUM_ELE_PER_FLOAT4], &B[B_global_row * N + B_global_col], src_bytes);
+
+
+} // B pass loop
+    
+}
+
 __global__ void fp16_mma_pipelined_kernel(size_t M, size_t N, size_t  K, const half* __restrict__ A, const half* __restrict__ B, half* __restrict__ C){
     
     const int bx = blockIdx.x;
@@ -91,51 +136,28 @@ __global__ void fp16_mma_pipelined_kernel(size_t M, size_t N, size_t  K, const h
     int warp_tile_row = WARP_TILE_SIZE * (warp_id / WARPS_PER_ROW);
     const int lane = tx % 32;  // for mma
 
+    // add a new stage dim as well. 
+    __shared__ __align__(16) half shared_mem_A[NUM_STAGES][BLOCK_M][SMEM_A_STRIDE];
+    __shared__ __align__(16) half shared_mem_B[NUM_STAGES][BLOCK_K][SMEM_B_STRIDE];
 
-    __shared__ __align__(16) half shared_mem_A[BLOCK_M][SMEM_A_STRIDE];
-    __shared__ __align__(16) half shared_mem_B[BLOCK_K][SMEM_B_STRIDE];
-    
-    // __shared__ __align__(16) half shared_mem_A_0[BLOCK_M][SMEM_A_STRIDE];
-    // __shared__ __align__(16) half shared_mem_A_1[BLOCK_M][SMEM_A_STRIDE];
-
-    // __shared__ __align__(16) half shared_mem_B_0[BLOCK_K][SMEM_B_STRIDE];
-    // __shared__ __align__(16) half shared_mem_B_1[BLOCK_K][SMEM_B_STRIDE];
 
     float acc[2][4][4] = {}; // for mma registers
 
+    // load the 0th slice since this will need to be loaded prior.
+    load_slice(M, N, K, A, B, 0, shared_mem_A[0], shared_mem_B[0]);
+    cp_async_commit();
+
     for(int ph = 0; ph < ceil_div(K, BLOCK_K); ph++){
 
-        for(int pass = 0; pass < A_VEC_PASSES; pass++){
-            
-            const int A_view_ty = pass * (NUM_THREADS / THREAD_PER_ROW_A) +  (tx / THREAD_PER_ROW_A);
-            const int A_view_tx = tx % THREAD_PER_ROW_A;
+        const int current_stage = ph % 2;
+        const int fill_stage = 1 - current_stage;
 
-            size_t A_global_row = by * BLOCK_M + A_view_ty;
-            size_t A_global_col = ph * BLOCK_K + A_view_tx * NUM_ELE_PER_FLOAT4;
-
-            uint32_t src_bytes = (A_global_row < M && A_global_col < K) ? 16 : 0; 
-
-            cp_async_16(&shared_mem_A[A_view_ty][A_view_tx * NUM_ELE_PER_FLOAT4], &A[A_global_row * K + A_global_col], src_bytes);
-
-        } // A pass loop
-
-        for(int pass = 0; pass < B_VEC_PASSES; pass++){
-
-            const int B_view_ty = pass * (NUM_THREADS / THREAD_PER_ROW_B) + (tx / THREAD_PER_ROW_B);
-            const int B_view_tx = tx % THREAD_PER_ROW_B;
-
-            size_t B_global_row = ph * BLOCK_K + B_view_ty;
-            size_t B_global_col = bx * BLOCK_N + B_view_tx * NUM_ELE_PER_FLOAT4;
-
-            uint32_t src_bytes = (B_global_row < K && B_global_col < N) ? 16 : 0; 
-            
-            cp_async_16(&shared_mem_B[B_view_ty][B_view_tx * NUM_ELE_PER_FLOAT4], &B[B_global_row * N + B_global_col], src_bytes);
-
-
-        } // B pass loop
+        // loading a and b slice.
+        load_slice(M, N, K, A, B, ph + 1, shared_mem_A[fill_stage], shared_mem_B[fill_stage]);
 
         cp_async_commit();
-        cp_async_wait<0>();
+
+        cp_async_wait<1>();
 
         __syncthreads();
 
@@ -153,7 +175,7 @@ __global__ void fp16_mma_pipelined_kernel(size_t M, size_t N, size_t  K, const h
             int start_row = warp_tile_row + piece * 16;
             int row = start_row + lane % 16; 
             int k = lane / 16 * 8;
-            ldmatrix_x4(&shared_mem_A[row][k], a_regs[piece]);
+            ldmatrix_x4(&shared_mem_A[current_stage][row][k], a_regs[piece]);
         
         }
 
@@ -166,7 +188,7 @@ __global__ void fp16_mma_pipelined_kernel(size_t M, size_t N, size_t  K, const h
             int start_col = warp_tile_col + piece * 16;
             int col = start_col + lane / 16 * 8;
             int row = lane % 16;
-            ldmatrix_x4_trans(&shared_mem_B[row][col], b_regs[piece]);
+            ldmatrix_x4_trans(&shared_mem_B[current_stage][row][col], b_regs[piece]);
 
         }
 
