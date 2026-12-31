@@ -5,7 +5,7 @@ A matrix multiply in CUDA C++ with 4-bit weights and FP16 activations (W4A16), w
 ## Plan
 
 1. 4-bit GEMV for a single token, on CUDA cores (done)
-2. FP16 GEMM on tensor cores: WMMA (done), then mma.sync, then a pipelined version
+2. FP16 GEMM on tensor cores: WMMA, then mma.sync, then a pipelined version (done)
 3. 4-bit weights on tensor cores, for batch sizes 1 to 128
 4. Nsight Compute profiling and a write-up
 
@@ -40,7 +40,30 @@ FP16 inputs and output with FP32 accumulation. Each block computes a 64 x 64 til
 |---|---|---|---|
 | 02 WMMA | 43.0 | 49.5% | 56.1% |
 | 02 WMMA, padded shared memory | 51.7 | 59.5% | 68.5% |
+| 03 ldmatrix + mma.sync | 59.9 | 68.9% | 78.4% |
+| 04 cp.async, two stages | 61.7 | 71.0% | 81.1% |
 
-In the first version every row of the B tile was exactly 128 bytes, so all 16 rows of a piece started on the same shared memory bank. Adding 8 unused values per row spreads them out. Nsight Compute shows shared load conflicts dropping from 19.4-way to 5.9-way. The main stall is now global memory latency.
+The 02 rows were measured in an earlier session than the 03 and 04 rows.
 
-Reproduce: `./build/gemm_fp16 2 --bench`
+In the first version every row of the B tile was exactly 128 bytes, so all 16 rows of a piece started on the same shared memory bank. Adding 8 unused values per row spreads them out. Nsight Compute shows shared load conflicts dropping from 19.4-way to 5.9-way. The main stall in kernel 02 is then global memory latency.
+
+Kernel 03 loads the fragments with ldmatrix, issues mma.sync directly, and each thread writes its own results to C.
+
+Kernel 04 copies global memory straight into shared memory with cp.async and keeps two buffers for A and B, so the next slice of K is in flight while the current one is being multiplied. With the same instructions but waiting for both slices before computing, it runs at about the speed of kernel 03, so the gain comes from the overlap.
+
+Decode shapes (M x N x K), in TFLOP/s:
+
+| shape | 03 | 04 | speedup | 04 % of cuBLAS |
+|---|---|---|---|---|
+| 16 x 4096 x 4096 | 3.55 | 5.73 | 1.61x | 61.9% |
+| 128 x 4096 x 4096 | 26.29 | 36.26 | 1.38x | 62.6% |
+| 16 x 1024 x 4096 | 0.94 | 1.65 | 1.75x | 26.5% |
+| 128 x 1024 x 4096 | 7.20 | 12.55 | 1.74x | 37.1% |
+| 16 x 14336 x 4096 | 8.67 | 9.61 | 1.11x | 77.0% |
+| 128 x 14336 x 4096 | 38.06 | 39.92 | 1.05x | 61.1% |
+| 16 x 4096 x 14336 | 3.78 | 6.45 | 1.71x | 64.2% |
+| 128 x 4096 x 14336 | 28.83 | 38.85 | 1.35x | 58.3% |
+
+The gain depends on how much other work there is to hide the wait. At 16 x 1024 x 4096 the grid is 16 blocks, one per busy SM, and Nsight Compute shows DRAM throughput at 12.8%. At 128 x 14336 x 4096 the grid is 448 blocks, several per SM, and DRAM throughput is 63.9%. The likely reason for the small gain there is that other blocks on the same SM already fill the wait.
+
+Reproduce: `./build/gemm_fp16 4 --bench` and `./build/gemm_fp16 4 --bench --decode`
