@@ -12,7 +12,7 @@ Please see the file/01_descision.md for why i chose this many blocks
 
 namespace {
 
-constexpr int piece_bytes = 16;// 0 .. 31 codes bytes is 16 cuz each of them is int4 which is 0.5 x 32 = 16 bytes.
+constexpr int piece_bytes = 16; // 0 .. 31 codes bytes is 16 cuz each of them is int4 which is 0.5 x 32 = 16 bytes.
 
 __global__ void w4a16_gemv_partial_kernel(const uint8_t* W, const half* A, half* C, const half* scale, float* workspace, int M, int N, int K){
 
@@ -74,9 +74,9 @@ __global__ void w4a16_gemv_partial_kernel(const uint8_t* W, const half* A, half*
                 int lo = int(m & 0xFFFF) - 8; // slot p
                 int hi = int(m >> 16) - 8; // slot p + 4
 
-                uint32_t a2   = a_words[4*w + p]; // two halves: A[k] and A[k+1]
-                float    a_lo = __half2float(__ushort_as_half(a2 & 0xFFFF)); // A[k]
-                float    a_hi = __half2float(__ushort_as_half(a2 >> 16)); // A[k+1]
+                uint32_t a2 = a_words[4*w + p]; // two halves: A[k] and A[k+1]
+                float a_lo = __half2float(__ushort_as_half(a2 & 0xFFFF)); // A[k]
+                float a_hi = __half2float(__ushort_as_half(a2 >> 16)); // A[k+1]
                 accu += float(lo) * a_lo + float(hi) * a_hi;
             }
         }
