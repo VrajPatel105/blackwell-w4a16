@@ -132,11 +132,16 @@ __device__ inline void load_slice_W(
 
 }
 
-__global__ void w4a16_mma_kernel(const uint8_t* W, const half* A, half* C, const half* scale, int M, int N, int K){
+__global__ void w4a16_mma_kernel(const uint8_t* W, const half* A, float* partial, const half* scale, int M, int N, int K, int phases_per_split){
     
     const int bx = blockIdx.x;
     const int by = blockIdx.y;
+    const int split = blockIdx.z;     // which chunk of K this block owns
     const int tx = threadIdx.x;
+
+    const int total_phases = ceil_div(K, BLOCK_K);
+    const int ph_start = split * phases_per_split;   // always even
+    const int ph_end = min(ph_start + phases_per_split, total_phases);
     int warp_id = tx / NUM_THREADS_PER_WARP;
     int warp_tile_col = WARP_TILE_SIZE * (warp_id % WARPS_PER_ROW);
     int warp_tile_row = WARP_TILE_SIZE * (warp_id / WARPS_PER_ROW);
@@ -149,22 +154,22 @@ __global__ void w4a16_mma_kernel(const uint8_t* W, const half* A, half* C, const
 
     float acc[2][4][4] = {}; // for mma registers
 
-    // load the 0th slice since this will need to be loaded prior.
-    // prologue
-    load_slice_A(M, N, K, A, 0, shared_mem_A[0]);
-    load_slice_W(W, N, K, 0, shared_mem_W_codes[0]);
+    // prologue: first A slice and first W load of this chunk
+    load_slice_A(M, N, K, A, ph_start, shared_mem_A[0]);
+    load_slice_W(W, N, K, ph_start / 2, shared_mem_W_codes[0]);
     cp_async_commit();
 
-    for(int ph = 0; ph < ceil_div(K, BLOCK_K); ph++){
+    // ph is the global phase (used for addresses), step counts from 0 (used for stages)
+    for(int ph = ph_start; ph < ph_end; ph++){
 
-        const int current_stage = ph % 2;
+        const int step = ph - ph_start;
+        const int current_stage = step % 2;
         const int fill_stage = 1 - current_stage;
 
-        // loading a and w slice.
         load_slice_A(M, N, K, A, ph + 1, shared_mem_A[fill_stage]);
-        // only the even ph will load W since we are doing 32x64 at once instead of 16x64. this is for the pipelined version.
-        if (ph % 2 == 0) {
-            const int w_fill_stage = 1 - (ph / 2) % 2;
+        // W is loaded 32 k at a time, so only on even phases
+        if (step % 2 == 0) {
+            const int w_fill_stage = 1 - (step / 2) % 2;
             load_slice_W(W, N, K, ph / 2 + 1, shared_mem_W_codes[w_fill_stage]);
         }
 
@@ -176,7 +181,7 @@ __global__ void w4a16_mma_kernel(const uint8_t* W, const half* A, half* C, const
 
         // dequant part
 
-        const int stage = (ph / 2) % 2;
+        const int stage = (step / 2) % 2;
         const int row = tx / 64;
         const int col = tx % 64;
         const int word_idx = (ph % 2) * 2 + row;
@@ -249,7 +254,9 @@ __global__ void w4a16_mma_kernel(const uint8_t* W, const half* A, half* C, const
         
     } // phase loop
 
-    // write back from mma to C
+    cp_async_wait<0>();   // nothing left in flight when the block exits
+
+    // write this chunk's FP32 partial sums
     for(int i = 0; i < 2; i++){
         for(int j = 0; j < 4; j++){
             // there are 4 floats for it's 8 pieces. 
@@ -265,7 +272,7 @@ __global__ void w4a16_mma_kernel(const uint8_t* W, const half* A, half* C, const
                 const size_t col = bx * BLOCK_N + warp_tile_col + (j * 8) + c + f % 2;
 
                 if(row < M && col < N){
-                    C[row * N + col] = __float2half(acc[i][j][f]);
+                    partial[(size_t(split) * M + row) * N + col] = acc[i][j][f];
                 }
             }
 
@@ -277,15 +284,34 @@ __global__ void w4a16_mma_kernel(const uint8_t* W, const half* A, half* C, const
 
 } // kernel
 
+// add the partial sums of all chunks: one thread per element of C
+__global__ void w4a16_mma_reduce_kernel(const float* __restrict__ partial, half* __restrict__ C, int M, int N, int splits){
+    const size_t total = size_t(M) * N;
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    float sum = 0.0f;
+    for (int s = 0; s < splits; s++) sum += partial[s * total + idx];
+    C[idx] = __float2half(sum);
+}
+
 
 } // namespace
 
 
-void w4a16_mma(const uint8_t* W, const half* A, half* C, const half* scale, int M, int N, int K, cudaStream_t stream){
+void w4a16_mma(const uint8_t* W, const half* A, half* C, const half* scale, float* workspace, int M, int N, int K, cudaStream_t stream){
+
+    const int phases = w4a16_mma_phases_per_split(M, N, K);
+    const int splits = w4a16_mma_splits(M, N, K);
 
     const dim3 block(NUM_THREADS);
-    const dim3 grid(ceil_div(N, BLOCK_N), ceil_div(M, BLOCK_M));
+    const dim3 grid(ceil_div(N, BLOCK_N), ceil_div(M, BLOCK_M), splits);
 
-    w4a16_mma_kernel<<<grid, block, 0, stream>>>(W, A, C, scale, M, N, K);
+    w4a16_mma_kernel<<<grid, block, 0, stream>>>(W, A, workspace, scale, M, N, K, phases);
+    CUDA_CHECK(cudaGetLastError());
+
+    constexpr int REDUCE_THREADS = 256;
+    const int reduce_blocks = int((size_t(M) * N + REDUCE_THREADS - 1) / REDUCE_THREADS);
+    w4a16_mma_reduce_kernel<<<reduce_blocks, REDUCE_THREADS, 0, stream>>>(workspace, C, M, N, splits);
     CUDA_CHECK(cudaGetLastError());
 }
