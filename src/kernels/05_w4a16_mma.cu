@@ -19,9 +19,9 @@ constexpr int THREAD_PER_ROW_W = BLOCK_N;   // 64 cols / 1 col per copy
 constexpr int MMA_TILE_SIZE = 16;
 
 // this below vars are on tile level
-// below, 8 is just the num of elements a float4 can read for fp16 dtype
+
+constexpr int NUM_ELE_PER_FLOAT4 = 8;
 constexpr int THREAD_PER_ROW_A = BLOCK_K / NUM_ELE_PER_FLOAT4; // this means how many threads do we have per row .. A shared tile is 64 x 16 and we are using float4, so one thread will read 16 bytes of fp16 which is 8 nums. and since it's 16 BLOCK_K, we will need 2 tthread per row 
-constexpr int THREAD_PER_ROW_W = BLOCK_N / NUM_ELE_PER_FLOAT4; // W size is 16 x 64
 
 constexpr int A_VEC_PASSES = (BLOCK_M * THREAD_PER_ROW_A) / NUM_THREADS;
 constexpr int W_VEC_PASSES = (BLOCK_K * THREAD_PER_ROW_W) / NUM_THREADS;
@@ -35,7 +35,6 @@ constexpr int SMEM_W_STRIDE = BLOCK_N + 8;   // 8 unused halves per row, so rows
 constexpr int NUM_STAGES = 2;
 
 static_assert((BLOCK_M * THREAD_PER_ROW_A) % NUM_THREADS == 0, "A tile must split evenly across threads");
-static_assert((BLOCK_K * THREAD_PER_ROW_B) % NUM_THREADS == 0, "B tile must split evenly across threads");
 static_assert(BLOCK_M % WARP_TILE_SIZE == 0, "BLOCK_M tile must be a multiple of warp tile");
 static_assert(BLOCK_N % WARP_TILE_SIZE == 0, "BLOCK_N tile must be a multiple of warp tile");
 static_assert(WARP_TILE_SIZE % 16 == 0, "Warp tile must be a multiple of 16 for our tensor cores to work!");
@@ -90,10 +89,9 @@ __device__ inline void load_slice_A(
     size_t M, size_t N, size_t K,
     const half* __restrict__ A,
     int slice,
-    half (*smem_A)[SMEM_A_STRIDE] // one A tile (one stage)
+    half (*smem_A)[SMEM_A_STRIDE]) // one A tile (one stage)
 {
     const int tx = threadIdx.x;
-    const int bx = blockIdx.x;
     const int by = blockIdx.y;
 
     for(int pass = 0; pass < A_VEC_PASSES; pass++){
@@ -164,7 +162,8 @@ __global__ void w4a16_mma_kernel(const uint8_t* W, const half* A, half* C, const
 
     // load the 0th slice since this will need to be loaded prior.
     // prologue
-    load_slice(M, N, K, A, 0, shared_mem_A[0]); 
+    load_slice_A(M, N, K, A, 0, shared_mem_A[0]);
+    load_slice_W(W, N, K, 0, shared_mem_W_codes[0]);
     cp_async_commit();
 
     for(int ph = 0; ph < ceil_div(K, BLOCK_K); ph++){
@@ -174,7 +173,11 @@ __global__ void w4a16_mma_kernel(const uint8_t* W, const half* A, half* C, const
 
         // loading a and w slice.
         load_slice_A(M, N, K, A, ph + 1, shared_mem_A[fill_stage]);
-        load_slice_W(W, N, K, ph / 2 + 1, shared_mem_W_codes[w_fill_stage]);
+        // only the even ph will load W since we are doing 32x64 at once instead of 16x64. this is for the pipelined version.
+        if (ph % 2 == 0) {
+            const int w_fill_stage = 1 - (ph / 2) % 2;
+            load_slice_W(W, N, K, ph / 2 + 1, shared_mem_W_codes[w_fill_stage]);
+        }
 
         cp_async_commit();
 
@@ -210,7 +213,7 @@ __global__ void w4a16_mma_kernel(const uint8_t* W, const half* A, half* C, const
             int start_col = warp_tile_col + piece * 16;
             int col = start_col + lane / 16 * 8;
             int row = lane % 16;
-            ldmatrix_x4_trans(&shared_mem_B[current_stage][row][col], b_regs[piece]);
+            ldmatrix_x4_trans(&shared_mem_W[current_stage][row][col], b_regs[piece]);
 
         }
 
