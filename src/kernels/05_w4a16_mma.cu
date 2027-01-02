@@ -24,7 +24,6 @@ constexpr int NUM_ELE_PER_FLOAT4 = 8;
 constexpr int THREAD_PER_ROW_A = BLOCK_K / NUM_ELE_PER_FLOAT4; // this means how many threads do we have per row .. A shared tile is 64 x 16 and we are using float4, so one thread will read 16 bytes of fp16 which is 8 nums. and since it's 16 BLOCK_K, we will need 2 tthread per row 
 
 constexpr int A_VEC_PASSES = (BLOCK_M * THREAD_PER_ROW_A) / NUM_THREADS;
-constexpr int W_VEC_PASSES = (BLOCK_K * THREAD_PER_ROW_W) / NUM_THREADS;
 
 
 constexpr int WARPS_PER_ROW = BLOCK_N / WARP_TILE_SIZE;
@@ -117,29 +116,19 @@ __device__ inline void load_slice_W(
     uint32_t (*smem_W_codes)[4]
 )
 {
+
     const int tx = threadIdx.x;
     const int bx = blockIdx.x;
 
-    for(int pass = 0; pass < W_VEC_PASSES; pass++){
-        
-        if(tx < THREAD_PER_ROW_W){
-            // we are using only the first 64 threads.
+    if (tx < THREAD_PER_ROW_W) {
+        const size_t W_global_row = slice;
+        const size_t W_global_col = bx * BLOCK_N + tx;
 
-            const int W_view_ty = pass + (tx / THREAD_PER_ROW_W);
-            const int W_view_tx = tx % THREAD_PER_ROW_W;
-    
-            const int W_global_row = slice + W_view_ty;
-            const int W_global_col = bx * BLOCK_N + W_view_tx;
+        const size_t offset = 16 * (W_global_row * N + W_global_col);
+        const uint32_t src_bytes = (W_global_row * 32 < K && W_global_col < N) ? 16 : 0;
 
-            const size_t offset = 16 * (W_global_row * N + W_global_col);
-            const uint32_t src_bytes = (W_global_row * 32 < K && W_global_col < N) ? 16 : 0;
-
-            cp_async_16(&smem_W_codes[tx][0], W + offset, src_bytes);
-
-        }
-
+        cp_async_16(&smem_W_codes[tx][0], W + offset, src_bytes);
     }
-
 
 }
 
@@ -182,6 +171,36 @@ __global__ void w4a16_mma_kernel(const uint8_t* W, const half* A, half* C, const
         cp_async_commit();
 
         cp_async_wait<1>();
+
+        __syncthreads();
+
+        // dequant part
+
+        const int stage = (ph / 2) % 2;
+        const int row = tx / 64;
+        const int col = tx % 64;
+        const int word_idx = (ph % 2) * 2 + row;
+
+        const uint32_t word = shared_mem_W_codes[stage][col][word_idx];
+        // for the scales
+        const int g = (ph * BLOCK_K) / 128; // which 128-k group
+        const int n = bx * BLOCK_N + col; // column in the whole W
+        const float s = __half2float(scale[g * N + n]);
+        
+        #pragma unroll
+        for (int p = 0; p < 4; p++) {
+
+            uint32_t m = (word >> (4 * p)) & 0x000F000F;
+            int lo = int(m & 0xFFFF) - 8; // slot p
+            int hi = int(m >> 16) - 8; // slot p + 4
+
+            const int k_lo = row * 8 + p * 2;
+            const int k_hi = k_lo + 1;
+
+            shared_mem_W[current_stage][k_lo][col] = __float2half(lo * s);
+            shared_mem_W[current_stage][k_hi][col] = __float2half(hi * s);
+
+        }
 
         __syncthreads();
 
