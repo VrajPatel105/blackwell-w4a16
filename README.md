@@ -6,10 +6,10 @@ A matrix multiply in CUDA C++ with 4-bit weights and FP16 activations (W4A16), w
 
 1. 4-bit GEMV for a single token, on CUDA cores (done)
 2. FP16 GEMM on tensor cores: WMMA, then mma.sync, then a pipelined version (done)
-3. 4-bit weights on tensor cores, for batch sizes 1 to 128
+3. 4-bit weights on tensor cores, for batch sizes 1 to 128 (done)
 4. Nsight Compute profiling and a write-up
 
-Every kernel is checked for correctness before it is timed: the 4-bit kernels against a PyTorch reference, the FP16 kernels against cuBLAS in FP32. Speed is compared with cuBLAS FP16. Marlin does not run on the RTX 5080, so that comparison is done on a rented H100. Runs on an RTX 5080 Laptop.
+Every kernel is checked for correctness before it is timed: the 4-bit kernels against a PyTorch reference, the FP16 kernels against cuBLAS in FP32. Speed is compared with cuBLAS FP16. Marlin does not run on the RTX 5080, so that comparison will be done on a rented H100. Runs on an RTX 5080 Laptop.
 
 ## Stage 1: 4-bit GEMV (M = 1)
 
@@ -67,3 +67,59 @@ Decode shapes (M x N x K), in TFLOP/s:
 The gain depends on how much other work there is to hide the wait. At 16 x 1024 x 4096 the grid is 16 blocks, one per busy SM, and Nsight Compute shows DRAM throughput at 12.8%. At 128 x 14336 x 4096 the grid is 448 blocks, several per SM, and DRAM throughput is 63.9%. The likely reason for the small gain there is that other blocks on the same SM already fill the wait.
 
 Reproduce: `./build/gemm_fp16 4 --bench` and `./build/gemm_fp16 4 --bench --decode`
+
+## Stage 3: W4A16 on tensor cores
+
+Kernel 05 computes C = A * dequant(W), where A is FP16 [M, K], W is INT4 [K, N] and M is 1 to 128. It takes the shared memory pipeline from kernel 04 and the weight format from kernel 01.
+
+Each block computes a 64 x 64 tile of C, 16 steps of K at a time. A is loaded 16 values of K at a time. W is loaded 32 values of K at a time, as 4-bit codes, so one load covers two steps. The codes are dequantized to FP16 inside the kernel, into a second shared memory buffer, and `mma.sync` reads from there.
+
+### Splitting K
+
+In the first version one block walked all of K for its tile. The output was correct, but on most shapes it ran at 0.2x to 0.65x of cuBLAS. At 16 x 1024 x 4096 (M x N x K) the grid was only 16 blocks, and Nsight Compute showed DRAM throughput at 2.4%. The kernel was waiting on W and had very little of it in flight.
+
+Now several blocks share a tile and each one takes a part of K. They write FP32 partial sums, and a reduce kernel adds them into C. The number of parts is chosen to give about 240 blocks, with at most 16 parts.
+
+M = 1, with K x N for the shape:
+
+| K x N | one block per tile | split K | gain |
+|---|---|---|---|
+| 4096 x 4096 | 104.1 us | 54.8 us | 1.90x |
+| 4096 x 1024 | 91.6 us | 21.9 us | 4.18x |
+| 4096 x 14336 | 153.3 us | 149.0 us | 1.03x |
+| 14336 x 4096 | 328.9 us | 169.4 us | 1.94x |
+
+4096 x 14336 already had enough blocks, so it barely changed.
+
+### Against cuBLAS FP16
+
+Speed of kernel 05 relative to cuBLAS FP16 on the same shape. Above 1 means kernel 05 is faster.
+
+| M | 4096 x 4096 | 4096 x 1024 | 4096 x 14336 | 14336 x 4096 |
+|---|---|---|---|---|
+| 1 | 1.06x | 1.06x | 1.12x | 1.01x |
+| 2 | 1.05x | 1.42x | 1.01x | 1.07x |
+| 4 | 1.04x | 1.42x | 1.00x | 1.07x |
+| 8 | 1.03x | 0.96x | 1.00x | 1.08x |
+| 16 | 1.06x | 0.96x | 0.97x | 1.08x |
+| 17 | 0.84x | 1.13x | 0.97x | 0.84x |
+| 32 | 0.81x | 0.81x | 0.92x | 0.97x |
+| 64 | 1.19x | 0.85x | 0.83x | 1.02x |
+| 128 | 0.68x | 0.84x | 0.69x | 0.63x |
+
+For most batch sizes up to 16 it is about level with cuBLAS, while reading weights that are a quarter of the size. It is clearly slower at M = 128. There the output needs two rows of blocks and each row reads W again. I have not profiled this case yet.
+
+### Kernel 01 is still faster at M = 1
+
+| K x N | kernel 01 | kernel 05 |
+|---|---|---|
+| 4096 x 4096 | 23.2 us | 54.8 us |
+| 4096 x 1024 | 13.8 us | 21.9 us |
+| 4096 x 14336 | 53.0 us | 149.0 us |
+| 14336 x 4096 | 54.5 us | 169.4 us |
+
+Kernel 01 was run again for this comparison (`results/01_bench.txt`). For a single token, the CUDA core kernel is the better choice on this GPU.
+
+All 36 cases pass the check against the reference. Full results are in `results/05_bench.txt` (before splitting K) and `results/05_bench_split.txt`.
+
+Reproduce: `./build/w4a16 5` and `./build/w4a16 5 --bench --ceiling 765`

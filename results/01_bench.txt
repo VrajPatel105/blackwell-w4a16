@@ -1,0 +1,8 @@
+case            kernel                  check  max_abs_err          ms       GB/s   % ceiling   cuBLAS ms   speedup
+4096x4096_1     01_w4a16_gemv           PASS      1.56e-03     0.02317      374.1       48.90     0.05850     2.52x
+case            kernel                  check  max_abs_err          ms       GB/s   % ceiling   cuBLAS ms   speedup
+4096x1024_1     01_w4a16_gemv           PASS      1.52e-03     0.01382      157.2       20.55     0.02323     1.68x
+case            kernel                  check  max_abs_err          ms       GB/s   % ceiling   cuBLAS ms   speedup
+4096x14336_1    01_w4a16_gemv           PASS      1.89e-03     0.05296      572.4       74.82     0.16643     3.14x
+case            kernel                  check  max_abs_err          ms       GB/s   % ceiling   cuBLAS ms   speedup
+14336x4096_1    01_w4a16_gemv           PASS      2.19e-03     0.05453      555.9       72.67     0.17117     3.14x
