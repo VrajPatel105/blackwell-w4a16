@@ -15,21 +15,21 @@ constexpr int BLOCK_K = 16;
 constexpr int NUM_THREADS_PER_WARP = 32;
 constexpr int WARP_TILE_SIZE = 32; // will need this to be a multiple of 16 for tensor cores to work.
 constexpr int NUM_THREADS = ( (BLOCK_M / WARP_TILE_SIZE) * (BLOCK_N / WARP_TILE_SIZE) ) * NUM_THREADS_PER_WARP; // ((64/32) * (64/32)) * 32 = (2+2) * 32 = 4 * 32 = 128 threads.
-constexpr int NUM_ELE_PER_FLOAT4 = 8; // float4 reads 16 bytes and we have fp16 so 8 elements
+constexpr int THREAD_PER_ROW_W = BLOCK_N;   // 64 cols / 1 col per copy
 constexpr int MMA_TILE_SIZE = 16;
 
 // this below vars are on tile level
 // below, 8 is just the num of elements a float4 can read for fp16 dtype
 constexpr int THREAD_PER_ROW_A = BLOCK_K / NUM_ELE_PER_FLOAT4; // this means how many threads do we have per row .. A shared tile is 64 x 16 and we are using float4, so one thread will read 16 bytes of fp16 which is 8 nums. and since it's 16 BLOCK_K, we will need 2 tthread per row 
-constexpr int THREAD_PER_ROW_B = BLOCK_N / NUM_ELE_PER_FLOAT4; // B size is 16 x 64
+constexpr int THREAD_PER_ROW_W = BLOCK_N / NUM_ELE_PER_FLOAT4; // W size is 16 x 64
 
 constexpr int A_VEC_PASSES = (BLOCK_M * THREAD_PER_ROW_A) / NUM_THREADS;
-constexpr int B_VEC_PASSES = (BLOCK_K * THREAD_PER_ROW_B) / NUM_THREADS;
+constexpr int W_VEC_PASSES = (BLOCK_K * THREAD_PER_ROW_W) / NUM_THREADS;
 
 
 constexpr int WARPS_PER_ROW = BLOCK_N / WARP_TILE_SIZE;
 constexpr int SMEM_A_STRIDE = BLOCK_K + 8; // unused halves for smem A to avoid bank conflict for smemA too. 
-constexpr int SMEM_B_STRIDE = BLOCK_N + 8;   // 8 unused halves per row, so rows start on different banks 
+constexpr int SMEM_W_STRIDE = BLOCK_N + 8;   // 8 unused halves per row, so rows start on different banks 
 
 // for pipeline
 constexpr int NUM_STAGES = 2;
@@ -86,7 +86,7 @@ __device__ inline void cp_async_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
 }
 
-__device__ inline void load_slice(
+__device__ inline void load_slice_A(
     size_t M, size_t N, size_t K,
     const half* __restrict__ A,
     int slice,
@@ -109,24 +109,40 @@ __device__ inline void load_slice(
     cp_async_16(&smem_A[A_view_ty][A_view_tx * NUM_ELE_PER_FLOAT4], &A[A_global_row * K + A_global_col], src_bytes);
 
 } // A pass loop
-
-for(int pass = 0; pass < B_VEC_PASSES; pass++){
-
-    const int B_view_ty = pass * (NUM_THREADS / THREAD_PER_ROW_B) + (tx / THREAD_PER_ROW_B);
-    const int B_view_tx = tx % THREAD_PER_ROW_B;
-
-    size_t B_global_row = slice * BLOCK_K + B_view_ty;
-    size_t B_global_col = bx * BLOCK_N + B_view_tx * NUM_ELE_PER_FLOAT4;
-
-    uint32_t src_bytes = (B_global_row < K && B_global_col < N) ? 16 : 0; 
     
-    cp_async_16(&smem_B[B_view_ty][B_view_tx * NUM_ELE_PER_FLOAT4], &B[B_global_row * N + B_global_col], src_bytes);
+}
 
-    // we will need new loading since this one's for int4
+__device__ inline void load_slice_W(
+    const uint8_t* __restrict__ W,
+    size_t N, size_t K,
+    int slice,
+    uint32_t (*smem_W_codes)[4]
+)
+{
+    const int tx = threadIdx.x;
+    const int bx = blockIdx.x;
 
+    for(int pass = 0; pass < W_VEC_PASSES; pass++){
+        
+        if(tx < THREAD_PER_ROW_W){
+            // we are using only the first 64 threads.
 
-} // B pass loop
+            const int W_view_ty = pass + (tx / THREAD_PER_ROW_W);
+            const int W_view_tx = tx % THREAD_PER_ROW_W;
     
+            const int W_global_row = slice + W_view_ty;
+            const int W_global_col = bx * BLOCK_N + W_view_tx;
+
+            const size_t offset = 16 * (W_global_row * N + W_global_col);
+            const uint32_t src_bytes = (W_global_row * 32 < K && W_global_col < N) ? 16 : 0;
+
+            cp_async_16(&smem_W_codes[tx][0], W + offset, src_bytes);
+
+        }
+
+    }
+
+
 }
 
 __global__ void w4a16_mma_kernel(const uint8_t* W, const half* A, half* C, const half* scale, int M, int N, int K){
@@ -140,9 +156,9 @@ __global__ void w4a16_mma_kernel(const uint8_t* W, const half* A, half* C, const
     const int lane = tx % 32;  // for mma
 
     // add a new stage dim as well. 
-    __shared__ __align__(16) half shared_mem_A[NUM_STAGES][BLOCK_M][SMEM_A_STRIDE];
-    __shared__ __align__(16) half shared_mem_B[NUM_STAGES][BLOCK_K][SMEM_B_STRIDE];
-
+    __shared__ __align__(16) half shared_mem_A[NUM_STAGES][BLOCK_M][SMEM_A_STRIDE]; // 64x16
+    __shared__ __align__(16) half shared_mem_W[NUM_STAGES][BLOCK_K][SMEM_W_STRIDE]; // 16x64 dequanted vals live in this 
+    __shared__ __align__(16) uint32_t shared_mem_W_codes[NUM_STAGES][BLOCK_N][4]; // [stage][col][word].. buffer for keeping the int4 vals and converting these vals to half later.
 
     float acc[2][4][4] = {}; // for mma registers
 
@@ -156,8 +172,9 @@ __global__ void w4a16_mma_kernel(const uint8_t* W, const half* A, half* C, const
         const int current_stage = ph % 2;
         const int fill_stage = 1 - current_stage;
 
-        // loading a and b slice.
-        load_slice(M, N, K, A, ph + 1, shared_mem_A[fill_stage]); 
+        // loading a and w slice.
+        load_slice_A(M, N, K, A, ph + 1, shared_mem_A[fill_stage]);
+        load_slice_W(W, N, K, ph / 2 + 1, shared_mem_W_codes[w_fill_stage]);
 
         cp_async_commit();
 
